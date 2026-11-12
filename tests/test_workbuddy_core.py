@@ -9,9 +9,12 @@ import os
 import re
 import sys
 import tempfile
+import threading
+import errno
 import time
 import types
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -41,6 +44,14 @@ def assignment_value(name):
 
 def load_functions(*names, **globals_):
     namespace = {"__builtins__": __builtins__, **globals_}
+    if set(names) & {"interpret_failure", "run_account"}:
+        names = ("is_unapproved_channel", *names)
+    if set(names) & {"_bootstrap_store", "refresh_all", "auto_refresh", "_refresh_account_once", "load_accounts"}:
+        names = ("_token_store_lock", "_write_refresh_recovery", "_save_refresh_store", "_load_refresh_store", *names)
+        namespace.update(contextmanager=contextlib.contextmanager, threading=threading,
+                         errno=errno, _TOKEN_STORE_THREAD_LOCK=threading.Lock(), uuid=uuid)
+    if "_rebuild_token_file" in names and "_jwt_claims" not in names:
+        names = ("_jwt_claims", *names)
     body = [FUNCTIONS[name] for name in names]
     module = ast.Module(body=body, type_ignores=[])
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
@@ -201,6 +212,9 @@ class CoreBehaviorTests(unittest.TestCase):
             _checkin_status=lambda session: {"today_checked_in": False},
             _checkin_tail=lambda session: "（签到连签2天）",
             t_daily_activity=lambda *args: calls.append("daily-activity"),
+            _sign_retry_record=lambda uid, now=None: (None, False),
+            _is_retryable_checkin_failure=lambda status, payload: False,
+            time=time,
         )
         logs = []
         module["t_sign"](object(), "u1", "nick", logs.append)
@@ -208,6 +222,42 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertIn("daily-checkin", " ".join(calls))
         self.assertIn("签到未确认", " ".join(logs))
         self.assertNotIn("签到成功", " ".join(logs))
+
+    def test_sign_credit_delayed_is_success_not_missing_credit(self):
+        calls = []
+
+        def api_retry(session, method, url, **kwargs):
+            calls.append(url)
+            if url.endswith("checkin-activity-status"):
+                return FakeResponse(payload={
+                    "code": 0,
+                    "data": {"active": True, "today_checked_in": False},
+                })
+            return FakeResponse(payload={
+                "code": 0,
+                "data": {"credit_delayed": True, "is_streak_day": True},
+            })
+
+        module = load_functions(
+            "_api_code_ok", "t_sign",
+            api_retry=api_retry,
+            BASE="https://example.test",
+            is_enterprise_denial=lambda status, payload: False,
+            _checkin_status=lambda session: {"today_checked_in": True},
+            _checkin_tail=lambda session: "（签到连签3天）",
+            t_daily_activity=lambda *args: calls.append("daily-activity"),
+            _sign_retry_record=lambda uid, now=None: (None, False),
+            _is_retryable_checkin_failure=lambda status, payload: False,
+            time=time,
+        )
+        logs = []
+        state = {}
+        module["t_sign"](object(), "u1", "nick", logs.append, state)
+        text = " ".join(logs)
+        self.assertIn("签到成功", text)
+        self.assertIn("积分待入账", text)
+        self.assertNotIn("回执缺少 credit", text)
+        self.assertTrue(state.get("checked_in"))
 
     def test_sign_10001_requires_fresh_checked_in_state(self):
         fresh_states = [{}, {"today_checked_in": True}]
@@ -231,6 +281,9 @@ class CoreBehaviorTests(unittest.TestCase):
             _checkin_status=lambda session: fresh_states.pop(0),
             _checkin_tail=lambda session: "",
             t_daily_activity=lambda *args: None,
+            _sign_retry_record=lambda uid, now=None: (None, False),
+            _is_retryable_checkin_failure=lambda status, payload: False,
+            time=time,
         )
         first_logs = []
         module["t_sign"](object(), "u1", "nick", first_logs.append)
@@ -444,39 +497,162 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertEqual([], claimed)
         self.assertIn("不按 1 冒领", " ".join(logs))
 
-    def test_401_refresh_helper_updates_state_once(self):
+    def test_401_refresh_preserves_other_accounts_and_stable_key(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            store_path = os.path.join(temp_dir, "wb_refresh_tokens.json")
-            refresh_calls = []
-            module = load_functions(
-                "_refresh_account_once",
-                os=os, json=json,
-                time=type("Time", (), {
-                    "strftime": staticmethod(lambda fmt: "2026-10-27 12:00"),
-                }),
-                REFRESH_STORE=store_path,
-                refresh_one=lambda rt, at="": (
-                    refresh_calls.append((rt, at)) or ("new-access", "new-refresh")),
-                jwt_user=lambda token: "user-1",
-                _rebuild_token_file=lambda store: None,
-            )
-            account = {
-                "note": "old-note",
-                "access_token": "old-access",
-                "refresh_token": "old-refresh",
-            }
-            logs = []
-            self.assertTrue(
-                module["_refresh_account_once"](account, logs.append))
-            self.assertEqual("new-access", account["access_token"])
-            self.assertEqual("new-refresh", account["refresh_token"])
-            self.assertEqual("user-1", account["note"])
-            with open(store_path, encoding="utf-8") as handle:
-                store = json.load(handle)
-            self.assertEqual(
-                "new-refresh", store["user-1"]["refresh_token"])
-            self.assertIn("已续期一次", " ".join(logs))
-            self.assertEqual([("old-refresh", "old-access")], refresh_calls)
+            path = Path(temp_dir) / "tokens.json"
+            original = {"first": {"access_token": "old-at", "refresh_token": "old-rt", "extra": "keep"},
+                        "second": {"access_token": "other-at", "refresh_token": "other-rt"}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            calls = []
+            module = load_functions("_refresh_account_once", os=os, json=json, uuid=uuid, time=time,
+                REFRESH_STORE=str(path), refresh_one=lambda rt, at: calls.append((rt, at)) or ("new-at", "new-rt"),
+                _rebuild_token_file=lambda store: None)
+            account = {"note": "first", "access_token": "old-at", "refresh_token": "old-rt"}
+            self.assertTrue(module["_refresh_account_once"](account, lambda message: None))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(original["second"], saved["second"])
+            self.assertEqual("keep", saved["first"]["extra"])
+            self.assertEqual("new-rt", saved["first"]["refresh_token"])
+            self.assertEqual("first", account["note"])
+            self.assertEqual([("old-rt", "old-at")], calls)
+
+    def test_401_refresh_rejects_unreadable_or_changed_pool_before_network(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            refresh = mock.Mock()
+            module = load_functions("_refresh_account_once", os=os, json=json, uuid=uuid, time=time,
+                REFRESH_STORE=str(path), refresh_one=refresh, _rebuild_token_file=mock.Mock())
+            account = {"note": "first", "refresh_token": "old-rt"}
+            for contents in (None, "{", "[]", json.dumps({"first": {"refresh_token": "different"}})):
+                with self.subTest(contents=contents):
+                    if contents is not None:
+                        path.write_text(contents, encoding="utf-8")
+                    self.assertFalse(module["_refresh_account_once"](account, lambda message: None))
+                    if contents is not None:
+                        self.assertEqual(contents, path.read_text(encoding="utf-8"))
+            refresh.assert_not_called()
+
+    def test_401_refresh_write_failure_keeps_original_and_recovery_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            original = json.dumps({"first": {"refresh_token": "old-rt"}, "second": {"refresh_token": "other-rt"}})
+            path.write_text(original, encoding="utf-8")
+            module = load_functions("_refresh_account_once", os=os, json=json, uuid=uuid, time=time,
+                REFRESH_STORE=str(path), refresh_one=lambda rt, at: ("new-at", "new-rt"),
+                _rebuild_token_file=mock.Mock())
+            with mock.patch.object(os, "replace", side_effect=OSError("failed")):
+                with self.assertRaises(RuntimeError):
+                    module["_refresh_account_once"]({"note": "first", "refresh_token": "old-rt"}, lambda message: None)
+            self.assertEqual(original, path.read_text(encoding="utf-8"))
+            copies = list(Path(temp_dir).glob("tokens.json.tmp-*"))
+            self.assertEqual(1, len(copies))
+            self.assertEqual("new-rt", json.loads(copies[0].read_text(encoding="utf-8"))["first"]["refresh_token"])
+
+    def test_401_concurrent_refresh_preserves_both_accounts_and_token_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            token_file = Path(temp_dir) / "access.txt"
+            path.write_text(json.dumps({name: {"access_token": name + "-old-at", "refresh_token": name + "-old-rt"}
+                                        for name in ("first", "second")}), encoding="utf-8")
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+            def refresh(rt, at):
+                calls.append(rt)
+                if rt == "first-old-rt":
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test timed out")
+                return rt.replace("old-rt", "new-at"), rt.replace("old-rt", "new-rt")
+            module = load_functions("_refresh_account_once", "_rebuild_token_file", os=os, json=json, time=time,
+                REFRESH_STORE=str(path), TOKEN_FILE=str(token_file), refresh_one=refresh,
+                jwt_user=lambda token: token.split("-")[0])
+            accounts = [{"note": name, "access_token": name + "-old-at", "refresh_token": name + "-old-rt"}
+                        for name in ("first", "second")]
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(module["_refresh_account_once"], accounts[0], lambda message: None)
+                self.assertTrue(entered.wait(5))
+                second = executor.submit(module["_refresh_account_once"], accounts[1], lambda message: None)
+                try:
+                    self.assertEqual(["first-old-rt"], calls)
+                finally:
+                    release.set()
+                self.assertTrue(first.result(timeout=5))
+                self.assertTrue(second.result(timeout=5))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual("first-new-rt", saved["first"]["refresh_token"])
+            self.assertEqual("second-new-rt", saved["second"]["refresh_token"])
+            self.assertEqual({"first-new-at", "second-new-at"}, set(token_file.read_text(encoding="utf-8").split("@")))
+
+    def test_401_same_account_concurrent_refresh_uses_one_rotation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            path.write_text(json.dumps({"first": {"access_token": "old-at", "refresh_token": "old-rt"}}), encoding="utf-8")
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+            def refresh(rt, at):
+                calls.append(rt)
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test timed out")
+                return "new-at", "new-rt"
+            module = load_functions("_refresh_account_once", os=os, json=json, time=time, REFRESH_STORE=str(path),
+                                    refresh_one=refresh, _rebuild_token_file=mock.Mock())
+            accounts = [{"note": "first", "access_token": "old-at", "refresh_token": "old-rt"} for _ in range(2)]
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(module["_refresh_account_once"], accounts[0], lambda message: None)
+                self.assertTrue(entered.wait(5))
+                second = executor.submit(module["_refresh_account_once"], accounts[1], lambda message: None)
+                release.set()
+                self.assertTrue(first.result(timeout=5))
+                self.assertTrue(second.result(timeout=5))
+            self.assertEqual(["old-rt"], calls)
+            self.assertEqual([("new-at", "new-rt")] * 2,
+                             [(account["access_token"], account["refresh_token"]) for account in accounts])
+
+    def test_401_reuses_credentials_rotated_by_another_executor(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            path.write_text(json.dumps({"first": {"access_token": "new-at", "refresh_token": "new-rt"}}), encoding="utf-8")
+            refresh = mock.Mock()
+            module = load_functions("_refresh_account_once", os=os, json=json, time=time, REFRESH_STORE=str(path),
+                                    refresh_one=refresh, _rebuild_token_file=mock.Mock())
+            account = {"note": "first", "access_token": "old-at", "refresh_token": "old-rt"}
+            self.assertTrue(module["_refresh_account_once"](account, lambda message: None))
+            self.assertEqual(("new-at", "new-rt"), (account["access_token"], account["refresh_token"]))
+            refresh.assert_not_called()
+
+    def test_401_merges_changes_during_refresh_and_rejects_same_account_conflict(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "tokens.json"
+            original = {"first": {"access_token": "old-at", "refresh_token": "old-rt", "extra": "old"},
+                        "second": {"refresh_token": "second-old"}}
+            for conflict in (False, True):
+                with self.subTest(conflict=conflict):
+                    path.write_text(json.dumps(original), encoding="utf-8")
+                    def refresh(rt, at):
+                        other = json.loads(path.read_text(encoding="utf-8"))
+                        other["second"]["refresh_token"] = "second-new"
+                        other["first"]["extra"] = "changed"
+                        if conflict:
+                            other["first"]["refresh_token"] = "external-rt"
+                        path.write_text(json.dumps(other), encoding="utf-8")
+                        return "new-at", "new-rt"
+                    module = load_functions("_refresh_account_once", os=os, json=json, time=time,
+                        REFRESH_STORE=str(path), refresh_one=refresh, _rebuild_token_file=mock.Mock())
+                    account = {"note": "first", "refresh_token": "old-rt"}
+                    if conflict:
+                        with self.assertRaises(RuntimeError):
+                            module["_refresh_account_once"](account, lambda message: None)
+                        copies = list(Path(temp_dir).glob("tokens.json.tmp-*"))
+                        self.assertEqual("new-rt", json.loads(copies[0].read_text(encoding="utf-8"))["first"]["refresh_token"])
+                    else:
+                        self.assertTrue(module["_refresh_account_once"](account, lambda message: None))
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual("second-new", saved["second"]["refresh_token"])
+                    self.assertEqual("changed", saved["first"]["extra"])
+                    self.assertEqual("external-rt" if conflict else "new-rt", saved["first"]["refresh_token"])
 
     def test_refresh_one_sends_cn_header_subset_and_empty_body(self):
         session = FakeSession([FakeResponse(payload={
@@ -831,16 +1007,246 @@ class CoreBehaviorTests(unittest.TestCase):
                 "code": 0,
                 "data": {"reward_credit": 30},
             }),
+            FakeResponse(payload={
+                "code": 0,
+                "data": {"state": "idle", "daily_limit_reached": True},
+            }),
         ]
         session = FakeSession(response_queue)
         module = load_functions(
-            "_api_code_ok", "_dig", "t_travel", BASE="https://example.test")
+            "_api_code_ok", "_dig", "_read_travel_status", "_travel_observe",
+            "t_travel_prepare", "t_travel_depart", "t_travel",
+            BASE="https://example.test")
         logs = []
         module["t_travel"](session, "u1", "nick", logs.append)
         claim_call = [call for call in session.calls
                       if call[1].endswith("/buddy/travel/claim")][0]
         self.assertEqual({"record_id": "record-42"}, claim_call[2]["json"])
         self.assertIn("+30积分", " ".join(logs))
+
+    def test_travel_blindbox_cycle_claims_before_opening_and_departs_last(self):
+        class Session:
+            def __init__(self):
+                self.state = "arrived"
+                self.opens = 0
+                self.calls = []
+
+            def get(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("GET", path))
+                if path == "/buddy/visible":
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"has_buddy": True, "buddy_visible": True}})
+                if path == "/buddy/travel/status":
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {
+                            "state": self.state,
+                            "record_id": "record-1",
+                            "daily_limit_reached": False,
+                            "arrive_at": 0,
+                            "server_now": 0,
+                        },
+                    })
+                if path == "/buddy/quota":
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"balance": 30, "affordable": 3}})
+                if path == "/buddy/travel/config":
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"locations": [{"id": "loc-1", "name": "公园"}]},
+                    })
+                raise AssertionError("unexpected GET: " + path)
+
+            def post(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("POST", path))
+                if path == "/buddy/travel/claim":
+                    self.state = "idle"
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"reward_credit": 30}})
+                if path == "/buddy/open":
+                    self.opens += 1
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"results": [{
+                            "instance": {"name": "道具", "rarity": "R"}}]},
+                    })
+                if path == "/buddy/travel/depart":
+                    self.state = "traveling"
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"arrive_at": 3600, "server_now": 0},
+                    })
+                raise AssertionError("unexpected POST: " + path)
+
+        module = load_functions(
+            "_api_code_ok", "_dig", "_read_travel_status", "_travel_observe",
+            "t_travel_prepare", "t_travel_probe", "t_travel_depart",
+            "t_blindbox", "t_travel_blindbox_cycle",
+            BASE="https://example.test",
+            time=type("Time", (), {
+                "sleep": staticmethod(lambda seconds: None),
+            }),
+        )
+        session = Session()
+        logs = []
+        module["t_travel_blindbox_cycle"](
+            session, "u1", "nick", logs.append,
+            do_travel=True, do_blindbox=True)
+
+        claim_index = session.calls.index(("POST", "/buddy/travel/claim"))
+        status_indexes = [
+            i for i, call in enumerate(session.calls)
+            if call == ("GET", "/buddy/travel/status")
+        ]
+        quota_index = session.calls.index(("GET", "/buddy/quota"))
+        depart_index = session.calls.index(("POST", "/buddy/travel/depart"))
+        first_open_index = session.calls.index(("POST", "/buddy/open"))
+
+        self.assertEqual(2, len(status_indexes))
+        self.assertLess(claim_index, status_indexes[1])
+        self.assertLess(status_indexes[1], quota_index)
+        self.assertLess(quota_index, first_open_index)
+        self.assertLess(first_open_index, depart_index)
+        self.assertEqual(3, session.opens)
+        self.assertEqual("traveling", session.state)
+
+    def test_blindbox_opens_zero_three_or_five_times_after_idle(self):
+        class Session:
+            def __init__(self, affordable):
+                self.affordable = affordable
+                self.opens = 0
+                self.calls = []
+
+            def get(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("GET", path))
+                if path == "/buddy/visible":
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"has_buddy": True, "buddy_visible": True}})
+                if path == "/buddy/travel/status":
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"state": "idle", "daily_limit_reached": True},
+                    })
+                if path == "/buddy/quota":
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {
+                            "balance": self.affordable * 10,
+                            "affordable": self.affordable,
+                        },
+                    })
+                raise AssertionError("unexpected GET: " + path)
+
+            def post(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("POST", path))
+                if path == "/buddy/open":
+                    self.opens += 1
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"results": [{
+                            "instance": {"name": "道具", "rarity": "R"}}]},
+                    })
+                raise AssertionError("unexpected POST: " + path)
+
+        module = load_functions(
+            "_api_code_ok", "_dig", "_read_travel_status", "_travel_observe",
+            "t_travel_prepare", "t_travel_probe", "t_travel_depart",
+            "t_blindbox", "t_travel_blindbox_cycle",
+            BASE="https://example.test",
+            time=type("Time", (), {
+                "sleep": staticmethod(lambda seconds: None),
+            }),
+        )
+        for affordable, expected in ((0, 0), (3, 3), (9, 5)):
+            with self.subTest(affordable=affordable):
+                session = Session(affordable)
+                module["t_travel_blindbox_cycle"](
+                    session, "u1", "nick", lambda message: None,
+                    do_travel=False, do_blindbox=True)
+                self.assertEqual(expected, session.opens)
+                self.assertFalse(any(
+                    path == "/buddy/travel/depart"
+                    for _, path in session.calls))
+
+    def test_travel_blindbox_cycle_blocks_unsafe_travel_states(self):
+        class Session:
+            def __init__(self, state, claim_ok=True, state_after_claim="idle"):
+                self.state = state
+                self.claim_ok = claim_ok
+                self.state_after_claim = state_after_claim
+                self.calls = []
+
+            def get(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("GET", path))
+                if path == "/buddy/visible":
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"has_buddy": True, "buddy_visible": True}})
+                if path == "/buddy/travel/status":
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {
+                            "state": self.state,
+                            "record_id": "record-1",
+                            "daily_limit_reached": False,
+                            "arrive_at": 0,
+                            "server_now": 0,
+                        },
+                    })
+                if path == "/buddy/quota":
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"balance": 90, "affordable": 9}})
+                if path == "/buddy/travel/config":
+                    raise AssertionError("unsafe state must not read depart config")
+                raise AssertionError("unexpected GET: " + path)
+
+            def post(self, url, **kwargs):
+                path = url.split("/v2/activity/growth", 1)[1]
+                self.calls.append(("POST", path))
+                if path == "/buddy/travel/claim":
+                    if not self.claim_ok:
+                        return FakeResponse(500, {"code": 500, "msg": "claim failed"})
+                    self.state = self.state_after_claim
+                    return FakeResponse(payload={
+                        "code": 0, "data": {"reward_credit": 30}})
+                if path == "/buddy/open":
+                    raise AssertionError("unsafe state must not open blind box")
+                if path == "/buddy/travel/depart":
+                    raise AssertionError("unsafe state must not depart")
+                raise AssertionError("unexpected POST: " + path)
+
+        module = load_functions(
+            "_api_code_ok", "_dig", "_read_travel_status", "_travel_observe",
+            "t_travel_prepare", "t_travel_probe", "t_travel_depart",
+            "t_blindbox", "t_travel_blindbox_cycle",
+            BASE="https://example.test",
+            time=type("Time", (), {
+                "sleep": staticmethod(lambda seconds: None),
+            }),
+        )
+        cases = (
+            ("traveling", True, "idle"),
+            ("arrived", False, "idle"),
+            ("", True, "idle"),
+            ("unexpected", True, "idle"),
+            ("arrived", True, "traveling"),
+        )
+        for state, claim_ok, state_after_claim in cases:
+            with self.subTest(
+                    state=state, claim_ok=claim_ok,
+                    state_after_claim=state_after_claim):
+                session = Session(state, claim_ok, state_after_claim)
+                module["t_travel_blindbox_cycle"](
+                    session, "u1", "nick", lambda message: None,
+                    do_travel=True, do_blindbox=True)
+                paths = [path for _, path in session.calls]
+                self.assertNotIn("/buddy/open", paths)
+                self.assertNotIn("/buddy/travel/config", paths)
+                self.assertNotIn("/buddy/travel/depart", paths)
 
     def test_webchat_success_stops_and_failure_deletes(self):
         module = load_functions(
@@ -1213,19 +1619,47 @@ class CoreBehaviorTests(unittest.TestCase):
     def test_workbuddy_11140_is_account_restricted_not_token_expiry(self):
         module = load_functions(
             "interpret_failure", "is_account_restricted", json=json)
-        description, skip = module["interpret_failure"](
-            403, {"code": 11140, "msg": "request illegal"})
+        positive_cases = (
+            (403, {"code": 11140, "msg": "request illegal"}),
+            (403, {"code": "11140", "message":
+                   "Your account shows unusual activity and has been restricted."}),
+            (403, '{"code":11140,"msg":"账号存在异常行为，已被限制使用"}'),
+            (403, {"code": 11140, "displayMsg": "账户存在异常行为"}),
+            (403, {"code": 11140, "displayMsg": "账户非法，已被限制使用"}),
+        )
+        for status, payload in positive_cases:
+            with self.subTest(payload=payload):
+                self.assertTrue(module["is_account_restricted"](status, payload))
+        description, skip = module["interpret_failure"](*positive_cases[0])
         self.assertTrue(skip)
         self.assertIn("账号受限", description)
         self.assertNotIn("Token", description)
-        self.assertTrue(module["is_account_restricted"](
-            403, {"msg": "account restricted"}))
-        self.assertTrue(module["is_account_restricted"](
-            403, "<html><title>11140 request illegal</title></html>"))
         self.assertFalse(module["is_account_restricted"](
             401, {"msg": "token expired"}))
         self.assertTrue(module["interpret_failure"](
             401, {"msg": "token expired"})[1])
+
+    def test_workbuddy_11140_rate_limit_and_body_examples_are_not_restricted(self):
+        module = load_functions(
+            "interpret_failure", "is_account_restricted", json=json)
+        negative_cases = (
+            (429, {"code": 11140, "msg":
+                   "The model provider is rate-limiting requests."}),
+            (429, {"code": 11140, "msg": "too many requests"}),
+            (403, {"code": 50400, "msg": "account restricted"}),
+            (403, {"msg": "request illegal"}),
+            (403, {"code": 11140, "msg": "normal",
+                   "data": {"content": "code=11140 request illegal"}}),
+            (403, "<html><title>11140 request illegal</title></html>"),
+        )
+        for status, payload in negative_cases:
+            with self.subTest(payload=payload):
+                self.assertFalse(module["is_account_restricted"](status, payload))
+        description, skip = module["interpret_failure"](
+            429, {"code": 11140,
+                  "msg": "The model provider is rate-limiting requests."})
+        self.assertFalse(skip)
+        self.assertNotIn("账号受限", description)
 
     def test_local_expert_flow_uses_real_chat_and_local_events(self):
         states = [("accepted", 0, 1), ("completed", 1, 1), ("completed", 1, 1)]
@@ -1835,11 +2269,258 @@ class CoreBehaviorTests(unittest.TestCase):
             _checkin_tail=lambda s: "",
             t_daily_activity=lambda *a: None,
             _checkin_status=lambda s: {"today_checked_in": True},
+            _sign_retry_record=lambda uid, now=None: (None, False),
+            time=time,
         )
         state = {}
         with contextlib.redirect_stdout(io.StringIO()):
             module["t_sign"](Session(), "uid", "nick", lambda m: None, state)
         self.assertTrue(state.get("checked_in"))
+
+
+class SignRetryStateMachineTests(unittest.TestCase):
+    def _sign_module(self, temp_dir, now=1_000):
+        fake_time = types.SimpleNamespace(
+            time=lambda: now,
+            strftime=time.strftime,
+            gmtime=time.gmtime,
+        )
+        return load_functions(
+            "_as_int",
+            "_sign_retry_path",
+            "_sign_retry_key",
+            "_sign_retry_load",
+            "_sign_retry_save",
+            "_sign_retry_record",
+            "_schedule_sign_retry",
+            "_sign_retry_clear",
+            "_is_retryable_checkin_failure",
+            "t_sign",
+            "run_sign_retry_only",
+            os=os,
+            json=json,
+            hashlib=hashlib,
+            math=math,
+            time=fake_time,
+            STATE_DIR=str(temp_dir),
+            SIGN_RETRY_FILE=str(Path(temp_dir) / "workbuddy_sign_retry.json"),
+            SIGN_RETRY_DELAYS=(10 * 60, 40 * 60),
+            beijing_today=lambda: __import__("datetime").date(2026, 11, 11),
+            BASE="https://example.test",
+            _api_code_ok=lambda code: code in (0, 200, "0", "200"),
+            is_enterprise_denial=lambda status, payload: False,
+            _checkin_tail=lambda session: "",
+            _checkin_status=lambda session: {"today_checked_in": False},
+            t_daily_activity=lambda *args: None,
+        )
+
+    def test_exact_transient_sign_failure_predicate(self):
+        module = load_functions(
+            "_as_int", "_is_retryable_checkin_failure", time=time)
+        check = module["_is_retryable_checkin_failure"]
+        self.assertTrue(check(500, {
+            "code": 10001, "msg": "签到失败，请稍后重试"}))
+        self.assertTrue(check("500", {
+            "code": "10001", "message": "请求处理中，请稍后重试"}))
+        self.assertFalse(check(400, {
+            "code": 10001, "msg": "企业账号不支持该操作"}))
+        self.assertFalse(check(429, {
+            "code": 10001, "msg": "请求处理中，请稍后重试"}))
+        self.assertFalse(check(500, {
+            "code": 10000, "msg": "签到失败，请稍后重试"}))
+        self.assertFalse(check(500, {
+            "code": 10001, "msg": "其他业务错误"}))
+
+    def test_retry_schedule_uses_first_failure_offsets_and_expires_after_two_retries(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir)
+            first, exhausted = module["_schedule_sign_retry"]("uid-secret", now=1_000)
+            self.assertFalse(exhausted)
+            self.assertEqual(1, first["round"])
+            self.assertEqual(1_600, first["next_at"])
+
+            second, exhausted = module["_schedule_sign_retry"]("uid-secret", now=1_600)
+            self.assertFalse(exhausted)
+            self.assertEqual(2, second["round"])
+            self.assertEqual(3_400, second["next_at"])
+
+            third, exhausted = module["_schedule_sign_retry"]("uid-secret", now=3_400)
+            self.assertIsNone(third)
+            self.assertTrue(exhausted)
+            state_path = Path(temp_dir) / "workbuddy_sign_retry.json"
+            self.assertEqual({}, json.loads(state_path.read_text(encoding="utf-8")))
+            self.assertNotIn("uid-secret", state_path.read_text(encoding="utf-8"))
+
+    def test_not_due_retry_cron_performs_zero_upstream_requests(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_000)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+            calls = []
+            module["api_retry"] = lambda *args, **kwargs: calls.append(args)
+            state = {}
+            logs = []
+            module["t_sign"](
+                object(), "uid-1", "nick", logs.append, state, retry_only=True)
+            self.assertEqual([], calls)
+            self.assertTrue(state.get("pending_retry"))
+            self.assertEqual(1_600, state.get("retry_at"))
+            self.assertIn("已排队", " ".join(logs))
+
+    def test_retry_state_is_isolated_per_uid_and_expires_across_day(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_000)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+            module["_schedule_sign_retry"]("uid-2", now=1_000)
+            state_path = Path(temp_dir) / "workbuddy_sign_retry.json"
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(2, len(saved))
+            self.assertNotIn("uid-1", state_path.read_text(encoding="utf-8"))
+
+            module["beijing_today"] = lambda: __import__("datetime").date(2026, 11, 12)
+            record, due = module["_sign_retry_record"]("uid-1", now=1_600)
+            self.assertIsNone(record)
+            self.assertFalse(due)
+
+    def test_due_retry_checks_status_and_clears_when_already_signed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_600)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+            calls = []
+
+            def api_retry(session, method, url, **kwargs):
+                calls.append(url)
+                return FakeResponse(payload={
+                    "code": 0,
+                    "data": {"active": True, "today_checked_in": True},
+                })
+
+            module["api_retry"] = api_retry
+            state = {}
+            module["t_sign"](
+                object(), "uid-1", "nick", lambda message: None,
+                state, retry_only=True)
+            self.assertEqual(1, len(calls))
+            self.assertTrue(calls[0].endswith("checkin-activity-status"))
+            self.assertTrue(state.get("checked_in"))
+            state_path = Path(temp_dir) / "workbuddy_sign_retry.json"
+            self.assertEqual({}, json.loads(state_path.read_text(encoding="utf-8")))
+
+    def test_exact_initial_500_10001_schedules_retry_but_other_errors_do_not(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_000)
+            responses = [
+                FakeResponse(payload={
+                    "code": 0,
+                    "data": {"active": True, "today_checked_in": False},
+                }),
+                FakeResponse(500, {
+                    "code": 10001, "msg": "签到失败，请稍后重试"}),
+            ]
+            module["api_retry"] = lambda *args, **kwargs: responses.pop(0)
+            state = {}
+            logs = []
+            module["t_sign"](
+                object(), "uid-1", "nick", logs.append, state)
+            self.assertTrue(state.get("pending_retry"))
+            self.assertEqual(1, state.get("retry_round"))
+            self.assertEqual(1_600, state.get("retry_at"))
+            self.assertIn("已排第 1 轮补签", " ".join(logs))
+
+    def test_retry_state_write_failure_is_reported_not_faked(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_000)
+            responses = [
+                FakeResponse(payload={
+                    "code": 0,
+                    "data": {"active": True, "today_checked_in": False},
+                }),
+                FakeResponse(500, {
+                    "code": 10001, "msg": "签到失败，请稍后重试"}),
+            ]
+            module["api_retry"] = lambda *args, **kwargs: responses.pop(0)
+            module["_sign_retry_save"] = mock.Mock(side_effect=OSError("disk full"))
+            state = {}
+            logs = []
+            module["t_sign"](
+                object(), "uid-1", "nick", logs.append, state)
+            self.assertFalse(state.get("pending_retry"))
+            self.assertIn("补签状态落盘失败", " ".join(logs))
+
+    def test_due_retry_status_exception_advances_to_next_scheduled_round(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_600)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+
+            def fail(*args, **kwargs):
+                raise RuntimeError("network down")
+
+            module["api_retry"] = fail
+            state = {}
+            module["t_sign"](
+                object(), "uid-1", "nick", lambda message: None,
+                state, retry_only=True)
+            self.assertTrue(state.get("pending_retry"))
+            self.assertEqual(2, state.get("retry_round"))
+            self.assertEqual(3_400, state.get("retry_at"))
+            saved = json.loads((Path(temp_dir) / "workbuddy_sign_retry.json")
+                               .read_text(encoding="utf-8"))
+            self.assertEqual(1, len(saved))
+            self.assertEqual(2, next(iter(saved.values()))["round"])
+
+    def test_due_retry_status_exception_on_second_round_exhausts_state(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=3_400)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+            module["_schedule_sign_retry"]("uid-1", now=1_600)
+
+            def fail(*args, **kwargs):
+                raise RuntimeError("network down")
+
+            module["api_retry"] = fail
+            state = {}
+            module["t_sign"](
+                object(), "uid-1", "nick", lambda message: None,
+                state, retry_only=True)
+            self.assertTrue(state.get("retry_exhausted"))
+            self.assertFalse(state.get("pending_retry"))
+            self.assertEqual({}, json.loads(
+                (Path(temp_dir) / "workbuddy_sign_retry.json")
+                .read_text(encoding="utf-8")))
+
+    def test_due_retry_non_success_status_response_clears_state(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_600)
+            module["_schedule_sign_retry"]("uid-1", now=1_000)
+            module["api_retry"] = lambda *args, **kwargs: FakeResponse(
+                403, {"code": 0, "data": {}})
+            module["t_sign"](
+                object(), "uid-1", "nick", lambda message: None, {},
+                retry_only=True)
+            self.assertEqual({}, json.loads(
+                (Path(temp_dir) / "workbuddy_sign_retry.json")
+                .read_text(encoding="utf-8")))
+
+    def test_retry_only_runner_never_calls_full_account_flow(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module = self._sign_module(temp_dir, now=1_600)
+            calls = []
+            module["ACCOUNTS"] = [
+                {"access_token": "token-1", "note": "account-1"},
+                {"access_token": "token-2", "note": "account-2"},
+            ]
+            module["uid_of"] = lambda token: token
+            module["nickname_of"] = lambda token: token
+            module["new_api"] = lambda token: ("session", token)
+            module["_sign_retry_record"] = lambda uid, now=None: (
+                ({"day": "2026-11-11", "round": 1, "next_at": 1_600}, True)
+                if uid == "token-1" else (None, False)
+            )
+            module["t_sign"] = (
+                lambda session, uid, nick, log, state, retry_only=False:
+                calls.append((session, uid, retry_only)))
+            with contextlib.redirect_stdout(io.StringIO()):
+                module["run_sign_retry_only"]()
+            self.assertEqual([(("session", "token-1"), "token-1", True)], calls)
 
 
 class TaskDispatchGuardTests(unittest.TestCase):
@@ -1917,6 +2598,323 @@ class TaskDispatchGuardTests(unittest.TestCase):
             "streak": 30, "energy": 15, "done": 1, "total": 2, "rest": [],
         }])
         self.assertIn("积分: 100 → 150（本轮 +50）", text)
+
+
+class WebReportAndBuddyAppTests(unittest.TestCase):
+    def test_report_web_event_posts_bare_array(self):
+        captured = {}
+
+        class Session:
+            def post(self, url, **kwargs):
+                captured["url"] = url
+                captured["json"] = kwargs.get("json")
+                return FakeResponse(payload={"code": 0, "msg": "OK"})
+
+        module = load_functions(
+            "report_web_event",
+            api_retry=lambda session, method, url, body=None, **kwargs: (
+                session.post(url, json=body, **kwargs)),
+            BASE="https://example.test",
+            derive_id=lambda uid, salt: "stable-id",
+            time=time,
+        )
+        response = module["report_web_event"](
+            Session(), "uid-1", "nick", "web_element_click",
+            "https://example.test/doc", "element-1", "资料库",
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIsInstance(captured["json"], list)
+        self.assertEqual("web_element_click", captured["json"][0]["eventCode"])
+
+    def test_buddy_enter_click_uses_boolean_is_first_page(self):
+        module = load_functions("desktop_buddy5_sequence")
+        events = module["desktop_buddy5_sequence"](
+            "uid-1", "nick", "buddy-1", "Buddy")
+        enter = next(
+            event for event in events
+            if event["eventCode"] == "buddyapp_enter_click"
+        )
+
+        self.assertIs(True, enter["isFirstPage"])
+
+    def test_buddy_app_claims_only_after_completed_readback(self):
+        claims = []
+        calls = {"buddy": 0}
+
+        def prog(session, code):
+            if code != "Buddy_App":
+                return None, None, None
+            calls["buddy"] += 1
+            if calls["buddy"] == 1:
+                return "accepted", 0, 1
+            return "completed", 1, 1
+
+        module = load_functions(
+            "t_buddy_apps",
+            prog=prog,
+            desktop_buddy5_sequence=lambda *args: [],
+            report_desktop_events=lambda *args: 200,
+            claim=lambda session, code, log: claims.append(code),
+            time=types.SimpleNamespace(sleep=lambda seconds: None),
+        )
+        logs = []
+        module["t_buddy_apps"](object(), "uid-1", "nick", logs.append)
+
+        self.assertEqual(["Buddy_App"], claims)
+        self.assertTrue(any("回读 completed 1/1" in line for line in logs))
+
+    def test_library_report_failure_is_visible_and_not_claimed(self):
+        claims = []
+
+        class Response:
+            status_code = 400
+
+            @staticmethod
+            def json():
+                return {
+                    "code": 10001,
+                    "msg": "10001:eventCode is empty or not string",
+                }
+
+        module = load_functions(
+            "t_library",
+            prog=lambda session, code: ("accepted", 0, 1),
+            report_web_event=lambda *args: Response(),
+            claim=lambda session, code, log: claims.append(code),
+            _api_code_ok=lambda code: code in (0, "0"),
+            LIB_DOC_URL="https://example.test/library",
+            time=types.SimpleNamespace(sleep=lambda seconds: None),
+        )
+        logs = []
+        module["t_library"](object(), "uid-1", "nick", logs.append)
+
+        self.assertEqual([], claims)
+        self.assertTrue(any("上报失败 HTTP 400" in line for line in logs))
+
+    def test_library_claims_after_completed_readback(self):
+        claims = []
+        states = iter([
+            ("accepted", 0, 1),
+            ("completed", 1, 1),
+        ])
+
+        class Response:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"code": 0, "msg": "OK"}
+
+        module = load_functions(
+            "t_library",
+            prog=lambda session, code: next(states),
+            report_web_event=lambda *args: Response(),
+            claim=lambda session, code, log: claims.append(code),
+            _api_code_ok=lambda code: code in (0, "0"),
+            LIB_DOC_URL="https://example.test/library",
+            time=types.SimpleNamespace(sleep=lambda seconds: None),
+        )
+        logs = []
+        module["t_library"](object(), "uid-1", "nick", logs.append)
+
+        self.assertEqual(["Library_read"], claims)
+        self.assertTrue(any("completed 1/1" in line for line in logs))
+
+
+class SkillShareTaskTests(unittest.TestCase):
+    def _namespace(
+        self, row, channel_payload, progress_values, report_status=200,
+        market_skills=None,
+    ):
+        responses = []
+        reports = []
+        claims = []
+        sleeps = []
+        progress = iter(progress_values)
+        if market_skills is None:
+            market_skills = [{
+                "skill_id": "skill_preferred",
+                "name": "Preferred Skill",
+                "description": "description",
+                "source": "builtin-market",
+            }]
+
+        class Session:
+            headers = {"Authorization": "Bearer test-token"}
+
+            def __init__(self):
+                self.responses = []
+
+            def post(self, url, **kwargs):
+                responses.append((url, kwargs))
+                self.responses.append((url, kwargs))
+                if "market/skill/list" in url:
+                    return FakeResponse(payload={
+                        "code": 0,
+                        "data": {"skills": market_skills},
+                    })
+                return FakeResponse(payload=channel_payload)
+
+        session = Session()
+        fake_time = types.SimpleNamespace(
+            time=lambda: 1_700_000_000,
+            sleep=sleeps.append,
+        )
+        module = load_functions(
+            "_skill_share_market_skill",
+            "_create_skill_share_channel",
+            "_skill_share_channel_events",
+            "t_skill_share",
+            api_retry=lambda *args, **kwargs: session.post(
+                kwargs.get("url") or args[2], **kwargs),
+            CBDOMAIN="https://example.test",
+            SKILL_SHARE_CHANNEL_URL="https://share.test/channels",
+            SKILL_FALLBACK=("skill_preferred", "Preferred Skill"),
+            _api_code_ok=lambda code: code in (0, "0"),
+            json=json,
+            DESKTOP_UA="WorkBuddy/5.9.3",
+            _as_int=lambda value: int(value or 0),
+            _task_snapshot_row=lambda snapshot, code: None,
+            _growth_task_row=lambda session, code: dict(row),
+            _accept_with_verify=lambda *args, **kwargs: True,
+            report_desktop_events=lambda session, uid, nick, events: (
+                reports.append(events) or report_status
+            ),
+            prog=lambda session, code: next(progress),
+            claim=lambda session, code, log: claims.append(code) or True,
+            time=fake_time,
+        )
+        return module, session, reports, claims, sleeps
+
+    def test_real_channel_and_progress_readback_gate_claim(self):
+        module, session, reports, claims, _ = self._namespace(
+            {
+                "task_code": "skill_share",
+                "accept_status": "accepted",
+                "progress": {"current": 0, "target": 1},
+            },
+            {
+                "code": 0,
+                "data": {
+                    "channel_id": "channel-1",
+                    "share_code": "share-1",
+                    "ways": [{
+                        "share_way": "link",
+                        "resource_ref": "https://share.example/skill",
+                    }],
+                },
+            },
+            [
+                ("accepted", 0, 1),
+                ("completed", 1, 1),
+            ],
+        )
+        logs = []
+        module["t_skill_share"](
+            session, "uid-1", "nick", logs.append, snapshot=None)
+
+        self.assertEqual(["skill_share"], claims)
+        self.assertEqual(1, len(reports))
+        self.assertEqual(
+            ["skill_share_channel_action", "skill_share_channel_action"],
+            [event["eventCode"] for event in reports[0]],
+        )
+        self.assertEqual(
+            ["click", "success"],
+            [event["panelAction"] for event in reports[0]],
+        )
+        self.assertTrue(any("✅" in line for line in logs))
+
+    def test_channel_without_progress_never_claims(self):
+        module, session, reports, claims, sleeps = self._namespace(
+            {
+                "task_code": "skill_share",
+                "accept_status": "accepted",
+                "progress": {"current": 0, "target": 1},
+            },
+            {
+                "code": 0,
+                "data": {
+                    "channel_id": "channel-1",
+                    "share_code": "share-1",
+                    "ways": [{
+                        "share_way": "link",
+                        "resource_ref": "https://share.example/skill",
+                    }],
+                },
+            },
+            [("accepted", 0, 1)] * 5,
+        )
+        logs = []
+        module["t_skill_share"](
+            session, "uid-1", "nick", logs.append, snapshot=None)
+
+        self.assertEqual(1, len(reports))
+        self.assertEqual([], claims)
+        self.assertEqual(4, len(sleeps))
+        self.assertTrue(any("进度未点亮" in line for line in logs))
+
+    def test_channel_failure_does_not_report_or_claim(self):
+        module, session, reports, claims, _ = self._namespace(
+            {
+                "task_code": "skill_share",
+                "accept_status": "accepted",
+                "progress": {"current": 0, "target": 1},
+            },
+            {"code": 110002, "msg": "not shareable", "data": {}},
+            [],
+        )
+        module["t_skill_share"](
+            session, "uid-1", "nick", lambda message: None, snapshot=None)
+
+        self.assertEqual([], reports)
+        self.assertEqual([], claims)
+
+    def test_locked_and_claimed_rows_are_noops(self):
+        for row in (
+            {
+                "task_code": "skill_share",
+                "accept_status": "accepted",
+                "locked": True,
+                "progress": {"current": 0, "target": 1},
+            },
+            {
+                "task_code": "skill_share",
+                "accept_status": "claimed",
+                "progress": {"current": 1, "target": 1},
+            },
+        ):
+            with self.subTest(row=row):
+                module, session, reports, claims, _ = self._namespace(
+                    row, {"code": 0, "data": {}}, []
+                )
+                module["t_skill_share"](
+                    session, "uid-1", "nick",
+                    lambda message: None, snapshot=None,
+                )
+                self.assertEqual([], reports)
+                self.assertEqual([], claims)
+
+    def test_empty_market_list_does_not_create_or_claim(self):
+        module, session, reports, claims, _ = self._namespace(
+            {
+                "task_code": "skill_share",
+                "accept_status": "accepted",
+                "progress": {"current": 0, "target": 1},
+            },
+            {"code": 0, "data": {}},
+            [],
+            market_skills=[],
+        )
+        logs = []
+        module["t_skill_share"](
+            session, "uid-1", "nick", logs.append, snapshot=None)
+
+        self.assertEqual([], reports)
+        self.assertEqual([], claims)
+        self.assertEqual(1, len(session.responses))
+        self.assertIn("市场列表未返回可分享技能", " ".join(logs))
 
 
 if __name__ == "__main__":

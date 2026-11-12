@@ -6,6 +6,7 @@
   · 签到失败            → 1（告警）
   · 企业版账号（上游不支持签到） → 0（不算失败）
   · 白名单主动排除签到   → 0（用户自己的选择）
+  · 已排入补签队列       → 0（v3.42+，本轮不算失败）
   · --query             → 0
   · WORKBUDDY_NOTIFY=0  → 即使失败也不推送，但退出码仍为 1
 
@@ -105,6 +106,12 @@ check("企业版账号 → 不推送", pushed == [], str(pushed))
 code = run_main([{"idx": 1, "checked_in": False, "checkin_skipped": True, "done": 19,
                   "total": 20, "rest": [], "level": 15, "energy": "?"}])
 check("白名单排除签到 → 退出码 0", code == 0, str(code))
+
+PENDING = {"idx": 1, "checked_in": False, "pending_retry": True, "done": 19,
+           "total": 20, "rest": ["checkin"], "level": 15, "energy": "?"}
+code = run_main([PENDING])
+check("已排补签 → 退出码 0（不算本轮失败）", code == 0, str(code))
+check("已排补签 → 不推送", pushed == [], str(pushed))
 
 code = run_main([FAIL], query_only=True)
 check("--query → 退出码 0", code == 0, str(code))

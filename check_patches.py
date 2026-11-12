@@ -28,8 +28,11 @@ GUARDS = (
     ("create_canvas 未下发守卫", "canvas_st is None"),
     ("automation_1 未下发守卫", 'if st is None:\n        log("   自动化任务'),
     ("playbook_prompt 未下发守卫", "playbook_st is None"),
-    ("RichMeow_Chat 未下发守卫", "need_rich = rich_st is not None"),
-    ("skill_1 未下发守卫", "need_skill = skill_st is not None"),
+    # v3.40 起上游把桌面两项改成「任务快照」统一终态判定，守卫语义没变、
+    # 实现换了：_task_snapshot_needs_action() 的契约是 locked/missing 不动作，
+    # 并在状态为 None 时打印「未下发项不执行」。
+    ("桌面任务快照终态边界（missing 不动作）", "locked/missing 不动作"),
+    ("桌面任务未下发不执行（v3.40+）", "未下发项不执行"),
 )
 for label, anchor in GUARDS:
     check(label, anchor in SOURCE)
@@ -46,8 +49,10 @@ check("WORKBUDDY_NOTIFY 文档存在", "WORKBUDDY_NOTIFY" in SOURCE)
 check("推送默认 fail", 'or "fail").strip().lower()' in SOURCE)
 check("fail 策略仍然静默成功轮", 'if mode == "fail" and ok:' in SOURCE)
 check("失败用 ❌ 标题区分", '"❌ WorkBuddy 签到失败"' in SOURCE)
-check("跳过签到的账号不算异常",
-      'if sm.get("checkin_skipped") or sm.get("enterprise"):' in SOURCE)
+check("跳过/补签中的账号不算异常",
+      'if sm.get("checkin_skipped") or sm.get("enterprise") or sm.get("pending_retry"):' in SOURCE)
+check("summary 带 pending_retry",
+      'summary["pending_retry"] = bool(' in SOURCE)
 
 # ---- 3. 面板定制：退出码 ----
 check("存在 _exit_code", "def _exit_code(summaries):" in SOURCE)
@@ -57,7 +62,7 @@ check("--query 直接返回 0",
 check("入口用 sys.exit(main())", 'if __name__ == "__main__":\n    sys.exit(main())' in SOURCE)
 
 # ---- 4. 面板定制：签到结论回传 ----
-check("t_sign 接受 status_out", "def t_sign(s, uid, nick, log, status_out=None):" in SOURCE)
+check("t_sign 接受 status_out", "def t_sign(s, uid, nick, log, status_out=None" in SOURCE)
 check("4 处签到成功都回传 checked_in",
       SOURCE.count('status_out["checked_in"] = True') == 4,
       "实际 %d 处" % SOURCE.count('status_out["checked_in"] = True'))

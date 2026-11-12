@@ -8,7 +8,7 @@
 ## 1. 一句话定位
 
 `workbuddy_daily.py` 是 WorkBuddy 的自动签到/刷任务脚本。本仓库（AvigatorC 的 fork）的 `prod` 分支
-= **上游 v3.36 + 呆呆面板定制**，部署在 10.100.100.179 的 Dumb-Panel 面板里，每天 00:10 / 18:10 各跑一次。
+= **上游 v3.45 + 呆呆面板定制**，部署在 10.100.100.179 的 Dumb-Panel 面板里，每天 00:10 / 18:10 各跑一次。
 
 同机还跑两个**不在本仓库**的任务：国际版每日活跃（§11）和极氪签到（§12）。
 
@@ -44,7 +44,7 @@
 
 | 分支 | 用途 | 当前 |
 |:--|:--|:--|
-| `prod` | **部署分支**，唯一需要打补丁的分支 | `3adc4d8`（上游 **v3.36** + 面板定制） |
+| `prod` | **部署分支**，唯一需要打补丁的分支 | 上游 **v3.45** + 面板定制（2026-11-12 同步） |
 | `main` | 跟上游（**本地没有这个分支**，只有 `upstream/main` 跟踪 ref，且是陈旧的 v3.25） | — |
 | `feat/notify-policy` | PR #38 的历史分支，已合并 | `47bbbb7` |
 
@@ -57,7 +57,7 @@
 需要在正常终端里 `git push fork prod`。
 
 线上文件与仓库 `prod` **字节一致**：
-`workbuddy_daily.py` sha256 `a5ff8eeb192d8b2eeb16e60dccc23d12a8a4a4bc8b85b44ce664400d568b85eb`（242297 字节）。
+`workbuddy_daily.py` sha256 `1cbdaf34b67f64f9036799271fc0efcad4923409416ef353a706944425b7b853`（300469 字节）。
 
 ---
 
@@ -77,6 +77,7 @@
 | 8 | `summary` | 多写一个 `checkin_skipped` 字段 |
 | 9 | 入口 | `sys.exit(main())`（否则退出码恒为 0，面板告警失效） |
 | 10 | `t_sign()` 文档 | `status_out` 说明改成「退出码与通知策略判定」 |
+| 11 | `_notify_ok()` / `_exit_code()` / `summary` | 上游 v3.42+ 的 `pending_retry`（已排补签队列）不算本轮失败，避免误推告警 |
 
 ---
 
@@ -96,7 +97,7 @@
 
 ### 现行机制（v3.26 起）
 
-守卫**完全由上游承载**，prod 不再自造 helper。`patch_panel.py` 会逐个断言这 6 个锚点存在：
+守卫**完全由上游承载**，prod 不再自造 helper。`patch_panel.py` 会逐个断言这 5 个锚点存在：
 
 | 任务 | 守卫写法（源码片段） |
 |:--|:--|
@@ -104,8 +105,12 @@
 | `create_canvas` | `canvas_st = prog(...)[0]` → `if canvas_st is None: …跳过` |
 | `automation_1` | `if st is None:` → `log("   自动化任务: …")` |
 | `playbook_prompt` | `playbook_st = prog(...)[0]` → `if playbook_st is None: …跳过` |
-| `RichMeow_Chat` | `need_rich = rich_st is not None and rich_st not in ("completed", "claimed")` |
-| `skill_1` | `need_skill = skill_st is not None and skill_st not in ("completed", "claimed")` |
+| `RichMeow_Chat` / `skill_1`（v3.40+） | 改由 `_task_snapshot_needs_action()` 统一终态判定：契约 `locked/missing 不动作`，状态为 `None` 时打印「未下发项不执行」 |
+
+> **v3.40 起的实现变化**：上游把桌面两项从 `need_rich = rich_st is not None …`
+> 换成「任务快照」统一终态判定。守卫语义没删、反而更严（done / ready / locked / missing
+> 都不动作），只是锚点字符串变了，所以 `patch_panel.py`、`check_patches.py`、
+> `tests/test_panel_guards.py` 三处同步换成 `locked/missing 不动作` + `未下发项不执行`。
 
 **如果上游哪天把守卫删了，`patch_panel.py` 会直接报错退出**，不会静默部署。
 
@@ -122,15 +127,15 @@
 | 工具 | 用途 | 命令 | 期望 |
 |:--|:--|:--|:--|
 | `patch_panel.py` | 把上游脚本转成面板版（不碰守卫，只校验） | `python patch_panel.py <上游脚本> <输出> [<上游测试> <测试输出>]` | 打印「已应用 14 个补丁」 |
-| `check_patches.py` | 静态校验面板定制 + 守卫（25 项） | `python check_patches.py workbuddy_daily.py` | `25/25 通过` |
-| `check_exit_codes.py` | 退出码/推送语义（12 项，stub 掉网络） | `python check_exit_codes.py workbuddy_daily.py` | `12/12 通过` |
-| `run_tests_offline.py` | 没有 `requests`、tempfile 受限时跑上游测试 | `python run_tests_offline.py tests/test_workbuddy_core.py` | `43 tests OK` |
+| `check_patches.py` | 静态校验面板定制 + 守卫（26 项） | `python check_patches.py workbuddy_daily.py` | `26/26 通过` |
+| `check_exit_codes.py` | 退出码/推送语义（14 项，stub 掉网络） | `python check_exit_codes.py workbuddy_daily.py` | `14/14 通过` |
+| `run_tests_offline.py` | 没有 `requests`、tempfile 受限时跑上游测试 | `python run_tests_offline.py tests/test_workbuddy_core.py` | `84 tests OK` |
 | `local_test_env.py` | 上面两个的桩（requests 命名空间 + 沙箱友好临时目录） | 被 import | — |
 
 测试三件套：
 
 ```bash
-python run_tests_offline.py tests/test_workbuddy_core.py   # 上游 43 项
+python run_tests_offline.py tests/test_workbuddy_core.py   # 上游 84 项
 python run_tests_offline.py tests/test_panel_guards.py     # 面板 8 项（退出码 + 守卫不变量）
 python run_tests_offline.py tests/test_credits_report.py   # 积分报告 7 项
 ```
@@ -156,13 +161,21 @@ python patch_panel.py <上游的 workbuddy_daily.py> /tmp/patched.py \
 git diff --no-index /tmp/patched.py workbuddy_daily.py     # 必须无输出
 
 # 3. 三道校验
-python check_patches.py workbuddy_daily.py        # 25/25
-python check_exit_codes.py workbuddy_daily.py     # 12/12
+python check_patches.py workbuddy_daily.py        # 26/26
+python check_exit_codes.py workbuddy_daily.py     # 14/14
 python run_tests_offline.py tests/test_workbuddy_core.py
 python run_tests_offline.py tests/test_panel_guards.py
 
 # 4. 提交 + 部署（见 §8）
 ```
+
+> **2026-11-12 实测**：沙箱里 `git -c http.sslBackend=openssl fetch` 也不可用
+> （`Ignoring unavailable SSL backend 'openssl'`，schannel 连不上 github.com:443）。
+> 本次改直接下载官方 release asset 取上游源码：
+> `https://github.com/L0NE-6/WorkBuddy-Daily/releases/download/v46/workbuddy_daily.py`
+> 与 `https://cdn.jsdelivr.net/gh/L0NE-6/WorkBuddy-Daily@v46/tests/test_workbuddy_core.py`，
+> 再用 `patch_panel.py` 生成 prod 版并覆盖。**务必核对 release 里的 sha256**
+> （v46 主脚本 `70b8b705…9bb`，298604 字节）。
 
 ---
 
@@ -197,7 +210,7 @@ docker exec -e WORKBUDDY_STATE_DIR=/app/Dumb-Panel/data -e WORKBUDDY_NOTIFY=0 \
 部署成功的判据：日志出现 `设计创意画布: 当前任务列表未下发（可能已下线），跳过`，
 且**会话列表没有新增 `canvas-*` 会话**、耗时从 ~58s 降到 ~17s。
 
-当前线上版本：`sha256 a5ff8eeb192d8b2eeb16e60dccc23d12a8a4a4bc8b85b44ce664400d568b85eb`（242297 字节，v3.36）。
+当前线上版本：`sha256 1cbdaf34b67f64f9036799271fc0efcad4923409416ef353a706944425b7b853`（300469 字节，v3.45）。
 
 ---
 
@@ -425,6 +438,7 @@ docker exec -e ZEEKR_TOKEN="$TOKEN" -e ZEEKR_NOTIFY=0 daidai-panel node /app/Dum
 
 | 日期 | 内容 |
 |:--|:--|
+| 2026-11-12 | 合并上游 **v3.37–v3.45**（延迟积分识别、盲盒/旅行状态机、签到瞬时失败补签、新增 `skill_share`、Library_read / Buddy_App 协议级修复）；上游把桌面守卫重构为任务快照，`patch_panel.py` / `check_patches.py` / `test_panel_guards.py` 三处锚点同步更新；新增 `pending_retry` 不算失败的语义适配（26/26 + 14/14 + 84 + 8 全绿）；因 HTTPS fetch 不可用，改从 release asset 下载同步 |
 | 2026-11-03 | 极氪 `zeekr.js` 升到上游 **v3.3.0**，移植 4 处面板定制（Server酱 通知 / 步数同值不补报 / 补报后复查 / 不假报完成）；耗时 221s→114s。穷尽排查「步行3000步」不达标：`sourceType`、`app_code`、身份头、`device_id`、`accountId` 全部无效，`initDayWalkData` 恒回 `data:null`，判定为服务端/Token 平台问题，待真机抓包 |
 | 2026-11-03 | 合并上游 **v3.29–v3.36**（续期 `uid_of` NameError、5.9.3 指纹、专家任务先 accept、专家任务回落 MP、盲盒结算时序、积分差值）；`patch_panel.py` 14 补丁重打、输出与合并结果字节一致 |
 | 2026-10-30 | 新增国际版每日任务：面板任务 id=17「WorkBuddy 国际版」，入口 `workbuddy_intl_run.py`（面板只认 python/node，`sh` 会被拒），`NO_NOTIFY=1` + `notify_on_failure=0` 双静默；实测国际版无日常任务、签到活动 `active=false`、等级任务不认 `chat_request_send` |

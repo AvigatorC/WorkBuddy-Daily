@@ -80,8 +80,11 @@ class GuardCoverageTests(unittest.TestCase):
         ("create_canvas", "canvas_st is None"),
         ("automation_1", 'if st is None:\n        log("   自动化任务'),
         ("playbook_prompt", "playbook_st is None"),
-        ("RichMeow_Chat", "need_rich = rich_st is not None"),
-        ("skill_1", "need_skill = skill_st is not None"),
+        # v3.40 起上游改用「任务快照」统一终态判定：守卫语义未变、实现换了。
+        # _task_snapshot_needs_action() 契约是 locked/missing 不动作，
+        # 状态为 None 时仍会打印「未下发项不执行」。
+        ("桌面任务快照 missing 不动作", "locked/missing 不动作"),
+        ("桌面任务未下发不执行", "未下发项不执行"),
     )
 
     def test_every_gate_handles_none(self):

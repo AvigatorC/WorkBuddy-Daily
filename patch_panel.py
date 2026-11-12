@@ -81,7 +81,7 @@ text = sub(
     '    for sm in summaries:\n'
     '        if sm.get("checked_in"):\n'
     '            continue\n'
-    '        if sm.get("checkin_skipped") or sm.get("enterprise"):\n'
+    '        if sm.get("checkin_skipped") or sm.get("enterprise") or sm.get("pending_retry"):\n'
     '            continue\n'
     '        return False\n'
     '    return True\n',
@@ -93,6 +93,7 @@ text = sub(
     '    checked_in 字段，自然落到 False。\n',
     '    判据只看签到结论：成功分支（含幂等命中「今天已签到」）会写 checked_in=True。\n'
     '    企业版（上游本就不支持签到）和用户用白名单显式跳过签到的账号不算失败；\n'
+    '    上游 v3.42 起「已排入补签队列」(pending_retry) 同样不算本轮失败。\n'
     '    账号级异常中断（run_account 抛错）没有 checked_in 字段，自然落到 False。\n',
     "2a2-notify-ok-doc", text)
 
@@ -127,11 +128,12 @@ text = sub(
     '    """面板按退出码判定任务成败：有账号签到未确认 → 1。\n'
     '\n'
     '    企业版 / 用户用白名单显式跳过签到的账号不算失败，否则每天都会误报。\n'
+    '    v3.42 起「已排入补签队列」(pending_retry) 也不算失败。\n'
     '    """\n'
     '    for sm in summaries:\n'
     '        if sm.get("checked_in"):\n'
     '            continue\n'
-    '        if sm.get("checkin_skipped") or sm.get("enterprise"):\n'
+    '        if sm.get("checkin_skipped") or sm.get("enterprise") or sm.get("pending_retry"):\n'
     '            continue\n'
     '        print("❌ 签到未成功确认: 账号%s（详见上方输出）" % sm.get("idx"))\n'
     '        print("   退出码 1 —— 调度器会据此判定本次任务失败并告警")\n'
@@ -182,7 +184,8 @@ text = sub(
     '    summary["checked_in"] = bool(_checkin_state.get("checked_in"))\n',
     '    # 签到结论（供退出码与 WORKBUDDY_NOTIFY 判定；未执行/未确认一律 False）\n'
     '    summary["checked_in"] = bool(_checkin_state.get("checked_in"))\n'
-    '    summary["checkin_skipped"] = bool(summary.get("enterprise") or _checkin_state.get("skipped"))\n',
+    '    summary["checkin_skipped"] = bool(summary.get("enterprise") or _checkin_state.get("skipped"))\n'
+    '    summary["pending_retry"] = bool(_checkin_state.get("pending_retry"))\n',
     "5c-summary-checkin-skipped", text)
 
 # ------------------------------------------------- 6 守卫必须还在（不插入，只校验）
@@ -190,8 +193,14 @@ GUARD_ANCHORS = (
     ("t_chat_n 未下发守卫", 'if st is None:\n            # 任务未下发'),
     ("create_canvas 未下发守卫", "canvas_st is None"),
     ("playbook_prompt 未下发守卫", "playbook_st is None"),
-    ("RichMeow_Chat 未下发守卫", "need_rich = rich_st is not None"),
-    ("skill_1 未下发守卫", "need_skill = skill_st is not None"),
+    # v3.40 起上游把桌面两项改成「任务快照」统一终态判定：need_rich /
+    # need_skill 不再由 `rich_st is not None` 直接算，改由
+    # _task_snapshot_needs_action() 决定。它的契约是
+    # 「done/ready 优先，actionable 次之，locked/missing 不动作」，
+    # 并在 rich_st/skill_st 为 None 时明确打印「未下发项不执行」。
+    # 守卫语义没被删，只是换了一套实现，所以锚点跟着换。
+    ("桌面任务快照终态边界（missing 不动作）", "locked/missing 不动作"),
+    ("桌面任务未下发不执行（v3.40+）", "未下发项不执行"),
 )
 
 
