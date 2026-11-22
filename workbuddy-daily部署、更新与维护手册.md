@@ -53,8 +53,8 @@
 - `upstream` → `L0NE-6/WorkBuddy-Daily`（SSH）
 - `fork` → `AvigatorC/WorkBuddy-Daily`（SSH）
 
-⚠️ **`prod` 领先 `fork/prod` 3 个提交**（`5d6860b`、`e41c5ca`、`3adc4d8`）。本机沙箱里 SSH/HTTPS 都推不了（见 §9），
-需要在正常终端里 `git push fork prod`。
+✅ **`prod` 与 `fork/prod` 已同步**（2026-11-22 通过 GitHub API 核实远端 SHA = `a0e5451…`）。
+若以后出现领先，本机沙箱 SSH/HTTPS 都推不了（见 §9），需在正常终端 `git push fork prod`。
 
 线上文件与仓库 `prod` **字节一致**：
 `workbuddy_daily.py`sha256`e0e44d6dddacd2071a1ed0344840a8339abef8d0c26c5ddf67d4179109cc6b71`（335771字节）。
