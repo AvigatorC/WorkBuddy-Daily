@@ -8,7 +8,7 @@
 ## 1. 一句话定位
 
 `workbuddy_daily.py` 是 WorkBuddy 的自动签到/刷任务脚本。本仓库（AvigatorC 的 fork）的 `prod` 分支
-= **上游 v3.51 + 呆呆面板定制**，部署在 10.100.100.179 的 Dumb-Panel 面板里，每天 00:10 / 18:10 各跑一次。
+= **上游 v3.61 + 呆呆面板定制**，部署在 10.100.100.179 的 Dumb-Panel 面板里，每天 00:10 / 18:10 各跑一次。
 
 同机还跑两个**不在本仓库**的任务：国际版每日活跃（§11）和极氪签到（§12）。
 
@@ -44,7 +44,7 @@
 
 | 分支 | 用途 | 当前 |
 |:--|:--|:--|
-| `prod` | **部署分支**，唯一需要打补丁的分支 | 上游 **v3.51** + 面板定制（2026-11-22 同步） |
+| `prod` | **部署分支**，唯一需要打补丁的分支 | 上游 **v3.61** + 面板定制（2026-12-17 同步） |
 | `main` | 跟上游（**本地没有这个分支**，只有 `upstream/main` 跟踪 ref，且是陈旧的 v3.25） | — |
 | `feat/notify-policy` | PR #38 的历史分支，已合并 | `47bbbb7` |
 
@@ -53,11 +53,12 @@
 - `upstream` → `L0NE-6/WorkBuddy-Daily`（SSH）
 - `fork` → `AvigatorC/WorkBuddy-Daily`（SSH）
 
-✅ **`prod` 与 `fork/prod` 已同步**（2026-11-22 通过 GitHub API 核实远端 SHA = `a0e5451…`）。
-若以后出现领先，本机沙箱 SSH/HTTPS 都推不了（见 §9），需在正常终端 `git push fork prod`。
+✅ **`prod` 与 `fork/prod` 已同步**（2026-12-17 推送后核实远端 SHA = `96da852…`）。
+沙箱里可以推送，但要设 `$env:GIT_SSH='C:\Windows\System32\OpenSSH\ssh.exe'`；
+Git 自带 ssh 会报 `couldn't create signal pipe, Win32 error 5`（见 §9）。
 
 线上文件与仓库 `prod` **字节一致**：
-`workbuddy_daily.py`sha256`e0e44d6dddacd2071a1ed0344840a8339abef8d0c26c5ddf67d4179109cc6b71`（335771字节）。
+`workbuddy_daily.py` sha256 `70eda7b06bc0b677fcee02eac987429fa8b2e647d5b272b79117f0874e41728b`（348650 字节）。
 
 ---
 
@@ -129,13 +130,13 @@
 | `patch_panel.py` | 把上游脚本转成面板版（不碰守卫，只校验） | `python patch_panel.py <上游脚本> <输出> [<上游测试> <测试输出>]` | 打印「已应用 14 个补丁」 |
 | `check_patches.py` | 静态校验面板定制 + 守卫（26 项） | `python check_patches.py workbuddy_daily.py` | `26/26 通过` |
 | `check_exit_codes.py` | 退出码/推送语义（14 项，stub 掉网络） | `python check_exit_codes.py workbuddy_daily.py` | `14/14 通过` |
-| `run_tests_offline.py` | 没有 `requests`、tempfile 受限时跑上游测试 | `python run_tests_offline.py tests/test_workbuddy_core.py` | `136 tests OK` |
+| `run_tests_offline.py` | 没有 `requests`、tempfile 受限时跑上游测试 | `python run_tests_offline.py tests/test_workbuddy_core.py` | `141 tests OK`（release 说的 262 含子测试） |
 | `local_test_env.py` | 上面两个的桩（requests 命名空间 + 沙箱友好临时目录） | 被 import | — |
 
 测试三件套：
 
 ```bash
-python run_tests_offline.py tests/test_workbuddy_core.py   # 上游 136 项
+python run_tests_offline.py tests/test_workbuddy_core.py   # 上游 141 项（v67）
 python run_tests_offline.py tests/test_panel_guards.py     # 面板 8 项（退出码 + 守卫不变量）
 python run_tests_offline.py tests/test_credits_report.py   # 积分报告 7 项
 ```
@@ -169,13 +170,14 @@ python run_tests_offline.py tests/test_panel_guards.py
 # 4. 提交 + 部署（见 §8）
 ```
 
-> **2026-11-12 实测**：沙箱里 `git -c http.sslBackend=openssl fetch` 也不可用
-> （`Ignoring unavailable SSL backend 'openssl'`，schannel 连不上 github.com:443）。
-> 本次改直接下载官方 release asset 取上游源码：
-> `https://github.com/L0NE-6/WorkBuddy-Daily/releases/download/v53/workbuddy_daily.py`
-> 与 `https://cdn.jsdelivr.net/gh/L0NE-6/WorkBuddy-Daily@v53/tests/test_workbuddy_core.py`,
-> 再用 `patch_panel.py` 生成 prod 版并覆盖。**务必核对 release 里的 sha256**
-> （v53 主脚本 `2974c724…db`，333906 字节；v53 的脚本版本号仍是 v3.51，改动主要在登录工具）。
+> **2026-12-17 实测**：`git fetch` 走 Git 自带 ssh 仍报 `Win32 error 5`，
+> 设 `$env:GIT_SSH='C:\Windows\System32\OpenSSH\ssh.exe'` 后 SSH 正常（认证通过）。
+> 取上游源码仍推荐直接下 release asset（API asset 端点比直链稳）：
+> `https://api.github.com/repos/L0NE-6/WorkBuddy-Daily/releases/assets/<asset_id>`（`Accept: application/octet-stream`）
+> 与 `https://cdn.jsdelivr.net/gh/L0NE-6/WorkBuddy-Daily@v67/tests/test_workbuddy_core.py`，
+> 再用 `patch_panel.py` 生成 prod 版并覆盖。**务必核对 release 里的 SHA256SUMS.txt**
+> （v67 主脚本 `ab28b0bef00572b5408cccae5e38cf2d6d436c22892aa483d9e149b8791d42dc`，346823 字节，
+> 脚本版本 v3.61）。
 
 ---
 
@@ -207,10 +209,11 @@ docker exec -e WORKBUDDY_STATE_DIR=/app/Dumb-Panel/data -e WORKBUDDY_NOTIFY=0 \
   daidai-panel python3 /app/Dumb-Panel/scripts/workbuddy_daily.py
 ```
 
-部署成功的判据：日志出现 `设计创意画布: 当前任务列表未下发（可能已下线），跳过`，
-且**会话列表没有新增 `canvas-*` 会话**、耗时从 ~58s 降到 ~17s。
+部署成功的判据：日志出现 `📋 任务自动识别：本账号下发 N 项… · 静默跳过 M 组`，
+`EXIT=0`，无 `⚠️未覆盖新任务`，且**会话列表没有新增 `canvas-*` 会话**。
+实测 v3.61 单次约 273 秒（活动任务慢轮询），不再是 v3.51 时代的 367 秒。
 
-当前线上版本：`sha256 e0e44d6dddacd2071a1ed0344840a8339abef8d0c26c5ddf67d4179109cc6b71`（335771 字节，v3.51）。
+当前线上版本：`sha256 70eda7b06bc0b677fcee02eac987429fa8b2e647d5b272b79117f0874e41728b`（348650 字节，v3.61）。
 
 ---
 
@@ -438,6 +441,7 @@ docker exec -e ZEEKR_TOKEN="$TOKEN" -e ZEEKR_NOTIFY=0 daidai-panel node /app/Dum
 
 | 日期 | 内容 |
 |:--|:--|
+| 2026-12-17 | 合并上游 **v3.52–v3.61**（release v54~v67）：新增「发现应用」`Buddy_APP_Click`（+50 积分/+5 能量，旧版漏领 6 轮）、桌面指纹升 5.12.3、活跃地图强制真实对话、星巴克 App 会话清理、令牌池 RT 吊销回退、任务自动识别与日志精简。v66/v67 删掉日志锚点「未下发项不执行」，三处守卫校验改用真判据 `snapshot.get("complete") and code not in have`；14 补丁全命中、26/26 + 14/14 + 141 + 8 全绿；部署后实跑 `🎁领奖[Buddy_APP_Click]: +50积分+5能量`，EXIT=0 |
 | 2026-11-22 | 合并上游 **v3.46–v3.51**（v47~v53）：桌面任务未下发守卫（team_3/expert_5/template_5）、认证换血 finally 还原、星巴克/记者节活动任务与 claim 到账回读、任务有效期提醒终态修正（Issue #57）、`skill_share` 事件口径改 `wechat/success/mini_program_card`；上游 14 补丁全命中、26/26 + 14/14 + 136 + 8 全绿；手册里的手机号换成白名单示例号以通过上游隐私扫描 |
 | 2026-11-12 | 合并上游 **v3.37–v3.45**（延迟积分识别、盲盒/旅行状态机、签到瞬时失败补签、新增 `skill_share`、Library_read / Buddy_App 协议级修复）；上游把桌面守卫重构为任务快照，`patch_panel.py` / `check_patches.py` / `test_panel_guards.py` 三处锚点同步更新；新增 `pending_retry` 不算失败的语义适配（26/26 + 14/14 + 84 + 8 全绿）；因 HTTPS fetch 不可用，改从 release asset 下载同步 |
 | 2026-11-03 | 极氪 `zeekr.js` 升到上游 **v3.3.0**，移植 4 处面板定制（Server酱 通知 / 步数同值不补报 / 补报后复查 / 不假报完成）；耗时 221s→114s。穷尽排查「步行3000步」不达标：`sourceType`、`app_code`、身份头、`device_id`、`accountId` 全部无效，`initDayWalkData` 恒回 `data:null`，判定为服务端/Token 平台问题，待真机抓包 |
