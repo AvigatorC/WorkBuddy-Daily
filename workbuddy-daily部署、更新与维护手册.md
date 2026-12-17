@@ -53,7 +53,8 @@
 - `upstream` → `L0NE-6/WorkBuddy-Daily`（SSH）
 - `fork` → `AvigatorC/WorkBuddy-Daily`（SSH）
 
-✅ **`prod` 与 `fork/prod` 已同步**（2026-12-17 推送后核实远端 SHA = `96da852…`）。
+✅ **`prod` 与 `fork/prod` 已同步**（2026-12-17 推送后 `git ls-remote fork refs/heads/prod`
+与本地 `git rev-parse prod` 一致；不要在这里硬编码 SHA，文档提交 itself 会改 SHA）。
 沙箱里可以推送，但要设 `$env:GIT_SSH='C:\Windows\System32\OpenSSH\ssh.exe'`；
 Git 自带 ssh 会报 `couldn't create signal pipe, Win32 error 5`（见 §9）。
 
