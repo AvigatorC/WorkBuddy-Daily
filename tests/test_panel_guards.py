@@ -82,9 +82,10 @@ class GuardCoverageTests(unittest.TestCase):
         ("playbook_prompt", "playbook_st is None"),
         # v3.40 起上游改用「任务快照」统一终态判定：守卫语义未变、实现换了。
         # _task_snapshot_needs_action() 契约是 locked/missing 不动作，
-        # 状态为 None 时仍会打印「未下发项不执行」。
+        # v66/v67 日志精简删了那行打印，真判据是 complete 快照且 code 不在 have。
         ("桌面任务快照 missing 不动作", "locked/missing 不动作"),
-        ("桌面任务未下发不执行", "未下发项不执行"),
+        ("桌面任务快照 missing 判定",
+         'if snapshot.get("complete") and code not in (snapshot.get("have") or set()):'),
     )
 
     def test_every_gate_handles_none(self):

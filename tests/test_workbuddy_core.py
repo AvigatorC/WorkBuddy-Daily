@@ -54,6 +54,11 @@ def load_functions(*names, **globals_):
                          errno=errno, _TOKEN_STORE_THREAD_LOCK=threading.Lock(), uuid=uuid)
     if "_rebuild_token_file" in names and "_jwt_claims" not in names:
         names = ("_jwt_claims", *names)
+    if "auto_refresh" in names:
+        if "_token_issued_at" not in names:
+            names = (*names, "_token_issued_at")
+        if "_jwt_claims" not in names:
+            names = (*names, "_jwt_claims")
     body = [FUNCTIONS[name] for name in names]
     module = ast.Module(body=body, type_ignores=[])
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
@@ -626,8 +631,9 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertIn("任务发现部分口径失败", text)
         self.assertIn("mp_new_task", text)
         self.assertIn("未覆盖新任务", text)
-        self.assertIn("等级任务(只发现): first_chat", text)
-        self.assertIn("等级任务需客户端: wechat_linked", text)
+        self.assertIn("等级任务 2 项", text)
+        self.assertIn("first_chat=", text)
+        self.assertIn("wechat_linked=", text)
 
     def test_sequential_tasks_7_uses_pc_flow_and_web_claim(self):
         calls = []
@@ -2369,6 +2375,62 @@ class CoreBehaviorTests(unittest.TestCase):
             self.assertFalse(Path(state_path).exists())
             self.assertIn("下轮继续重试", " ".join(logs))
 
+    def test_daily_activity_force_chat_skips_synthetic_event(self):
+        """issue #68：强制模式直接调一次免费模型对话，不发合成 chat_request_send。"""
+        calls = {"report": 0, "chat": 0}
+        scores = [0, 15]
+
+        def heatmap_score(session):
+            return scores.pop(0)
+
+        def report(*args, **kwargs):
+            calls["report"] += 1
+            return 200
+
+        def webchat2(session, kind, prompt):
+            calls["chat"] += 1
+            return "conv-id", "OK", "msg-id"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = str(Path(temp_dir) / "activity-state.json")
+            old_state = os.environ.get("WORKBUDDY_ACTIVITY_STATE")
+            old_force = os.environ.get("WORKBUDDY_ACTIVITY_FORCE_CHAT")
+            os.environ["WORKBUDDY_ACTIVITY_STATE"] = state_path
+            os.environ["WORKBUDDY_ACTIVITY_FORCE_CHAT"] = "1"
+            try:
+                module = load_functions(
+                    "_new_conversation_id", "_new_message_id",
+                    "t_daily_activity",
+                    os=os, json=json, time=time, uuid=uuid,
+                    CBDOMAIN="https://www.codebuddy.cn",
+                    WORKBUDDY_UA_CN="WorkBuddy/5.9.3",
+                    beijing_today=lambda: __import__("datetime").date(2026, 11, 30),
+                    _env_enabled=lambda name, default=True: True,
+                    _heatmap_today_score=heatmap_score,
+                    report=report,
+                    webchat2=webchat2,
+                )
+                logs = []
+                session = type("Session", (), {
+                    "get": lambda self, url, **kwargs: FakeResponse(payload={
+                        "data": {"streak": {"days": 2}},
+                    }),
+                })()
+                module["t_daily_activity"](session, "uid-3", "nick", logs.append)
+            finally:
+                for key, old in (("WORKBUDDY_ACTIVITY_STATE", old_state),
+                                 ("WORKBUDDY_ACTIVITY_FORCE_CHAT", old_force)):
+                    if old is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = old
+
+            joined = " ".join(logs)
+            self.assertEqual(0, calls["report"], "强制模式不应发合成事件")
+            self.assertEqual(1, calls["chat"], "应恰好跑一次真实对话")
+            self.assertIn("强制真实对话模式", joined)
+            self.assertTrue(Path(state_path).exists(), "计分确认后应写本地去重状态")
+
     def test_serverchan_sctp_url_and_title_normalization(self):
         posted = {}
 
@@ -2969,6 +3031,56 @@ class WebReportAndBuddyAppTests(unittest.TestCase):
 
         self.assertIs(True, enter["isFirstPage"])
 
+    def test_buddy_app_codes_discovers_new_discover_app_task(self):
+        """新版「体验 WorkBuddy『发现应用』」若换了 task_code，也要被认出来。"""
+        module = load_functions("_buddy_app_codes")
+        rows = [
+            {"task_code": "Buddy_App", "title": "发现应用"},
+            {"task_code": "Buddy_App_QQ", "title": "企鹅教师助手"},
+            {"task_code": "Discover_App_5_12", "title": "体验 WorkBuddy 「发现应用」",
+             "task_desc": "升级到电脑端5.12.3或以上版本，点击左上角「发现应用」进入任意一个 Buddy 应用。"},
+            {"task_code": "chat_5", "title": "和AI聊天5次"},
+        ]
+        codes = module["_buddy_app_codes"](rows=rows)
+        self.assertIn("Buddy_App", codes)
+        self.assertIn("Buddy_App_QQ", codes)
+        self.assertIn("Discover_App_5_12", codes)
+        self.assertNotIn("chat_5", codes)
+
+    def test_buddy_app_codes_snapshot_rows(self):
+        module = load_functions("_buddy_app_codes")
+        snap = {"rows": {"New_Buddy_Thing": {"task_code": "New_Buddy_Thing",
+                                             "title": "发现应用"}}}
+        self.assertIn("New_Buddy_Thing", module["_buddy_app_codes"](snapshot=snap))
+
+    def test_buddy_app_click_is_registered(self):
+        """线上实测的新任务 code Buddy_APP_Click 要进入名称表与已知集合。"""
+        names = assignment_value("TASK_NAME_CN")
+        self.assertIn("Buddy_APP_Click", names)
+        module = load_functions("_buddy_app_codes")
+        self.assertIn("Buddy_APP_Click", module["_buddy_app_codes"]())
+
+    def test_buddy_app_uses_real_qq_buddy_id_for_all_codes(self):
+        """Buddy_App 与动态新任务都要用真机验证过的企鹅教师助手 Buddy id。"""
+        seen = []
+
+        def prog(session, code):
+            if code in ("Buddy_App", "Discover_App_5_12"):
+                return "accepted", 0, 1
+            return None, None, None
+
+        module = load_functions(
+            "t_buddy_apps",
+            prog=prog,
+            QQ_TPL="cb_y5Dy46tPQGGWtueMxXbe",
+            desktop_buddy5_sequence=lambda uid, nick, bid, bname: seen.append((bid, bname)) or [],
+            report_desktop_events=lambda *args: 200,
+            claim=lambda session, code, log: True,
+            time=types.SimpleNamespace(sleep=lambda seconds: None),
+        )
+        module["t_buddy_apps"](object(), "uid-1", "nick", lambda m: None)
+        self.assertIn(("cb_y5Dy46tPQGGWtueMxXbe", "企鹅教师助手"), seen)
+
     def test_buddy_app_claims_only_after_completed_readback(self):
         claims = []
         calls = {"buddy": 0}
@@ -2984,6 +3096,7 @@ class WebReportAndBuddyAppTests(unittest.TestCase):
         module = load_functions(
             "t_buddy_apps",
             prog=prog,
+            QQ_TPL="cb_y5Dy46tPQGGWtueMxXbe",
             desktop_buddy5_sequence=lambda *args: [],
             report_desktop_events=lambda *args: 200,
             claim=lambda session, code, log: claims.append(code),
@@ -3519,7 +3632,8 @@ class CampaignTaskTests(unittest.TestCase):
             return True
 
         return load_functions(
-            "_campaign_poll", "t_campaigns", time=self._clock(),
+            "_campaign_poll", "t_campaigns", time=self._clock(), os=os,
+            _campaign_app_flush_cleanup=lambda _log: None,
             CAMPAIGN_SPECS=assignment_value("CAMPAIGN_SPECS"),
             CAMPAIGN_POLL=assignment_value("CAMPAIGN_POLL"),
             CAMPAIGN_GAP=assignment_value("CAMPAIGN_GAP"),

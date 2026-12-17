@@ -197,10 +197,12 @@ GUARD_ANCHORS = (
     # need_skill 不再由 `rich_st is not None` 直接算，改由
     # _task_snapshot_needs_action() 决定。它的契约是
     # 「done/ready 优先，actionable 次之，locked/missing 不动作」，
-    # 并在 rich_st/skill_st 为 None 时明确打印「未下发项不执行」。
-    # 守卫语义没被删，只是换了一套实现，所以锚点跟着换。
+    # v66/v67 日志精简删掉了「未下发项不执行」那行打印，但守卫语义没变：
+    # 「complete 快照且 code 不在 have」直接 return False，才是不发请求的真判据。
+    # 这条在 v3.51 与 v3.61 里都存在，作为锚点比日志文案稳。
     ("桌面任务快照终态边界（missing 不动作）", "locked/missing 不动作"),
-    ("桌面任务未下发不执行（v3.40+）", "未下发项不执行"),
+    ("桌面任务快照 missing 判定（未下发不动作）",
+     'if snapshot.get("complete") and code not in (snapshot.get("have") or set()):'),
 )
 
 

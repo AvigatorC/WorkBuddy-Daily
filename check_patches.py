@@ -30,9 +30,10 @@ GUARDS = (
     ("playbook_prompt 未下发守卫", "playbook_st is None"),
     # v3.40 起上游把桌面两项改成「任务快照」统一终态判定，守卫语义没变、
     # 实现换了：_task_snapshot_needs_action() 的契约是 locked/missing 不动作，
-    # 并在状态为 None 时打印「未下发项不执行」。
+    # v66/v67 删了那行打印，改用「complete 快照且 code 不在 have → False」这条真判据。
     ("桌面任务快照终态边界（missing 不动作）", "locked/missing 不动作"),
-    ("桌面任务未下发不执行（v3.40+）", "未下发项不执行"),
+    ("桌面任务快照 missing 判定（未下发不动作）",
+     'if snapshot.get("complete") and code not in (snapshot.get("have") or set()):'),
 )
 for label, anchor in GUARDS:
     check(label, anchor in SOURCE)

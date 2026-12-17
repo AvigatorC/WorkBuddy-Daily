@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🌱 WorkBuddy Daily - 全能签到脚本 v3.51（呆呆面板定制）
+🌱 WorkBuddy Daily - 全能签到脚本 v3.61（呆呆面板定制）
 ════════════════════════════════════════════════════════════════
 
 📌 这是什么
@@ -86,7 +86,10 @@
                              不设＝脚本同级目录（默认）；容器或脚本目录会被
                              重装/升级覆盖时建议指向持久目录
    WORKBUDDY_ACTIVITY_CHAT_FALLBACK
-                             【可选】热力图未计分时是否补一次真实对话（默认 1）
+                            【可选】热力图未计分时是否补一次真实对话（默认 1）
+   WORKBUDDY_ACTIVITY_FORCE_CHAT
+                            【可选】强制跳过合成事件，直接调免费模型完成一次对话点亮
+                            活跃地图/热力图（默认 0；等价 --activity-force-chat）
 
 获取变量值（首次必看）
    ⚠️ WorkBuddy 5.6.2+ 客户端默认开启 AtRestEncryption：认证文件里的 accessToken/refreshToken
@@ -163,7 +166,7 @@
    · 礼包补偿：先查 active/claimed/credit_num，再按回执 credit 判定本次到账；本地按活动期防重
    · 企业形态以账号 enterpriseId 为准；token_source 只表示授权流程，不作为跳过任务依据
    · 会话 ID：conversationId 用 UUID v4，request/message ID 用 32 hex 毫秒前缀；不再上报项目缩写前缀
-   · 官方指纹：CN 桌面 UA/版本/commit/releaseDate/cpu/内存对齐 5.9.3，并补 qimei36
+   · 官方指纹：CN 桌面 UA/版本/commit/releaseDate/cpu/内存对齐 5.12.3，并补 qimei36
    · 网页会话收尾：真实对话完成即 stop，失败再 delete；撞 10105 时自动清理同前缀旧会话
    · 凭据失效隔离：AT/RT 过期或格式错只跳过该账号并给出排障提示，不再整轮崩溃
    · 子任务开关：WORKBUDDY_TASKS（白名单）/ WORKBUDDY_SKIP_TASKS（黑名单）——
@@ -193,7 +196,7 @@
 🔒 隐私说明
    脚本不含任何账号、手机号、Token 或设备信息，所有凭据均由环境变量注入。
 """
-import sys, os, re, json, math, time, uuid, base64, glob, hashlib, hmac, glob as _glob, shutil, subprocess, threading, queue
+import sys, os, re, json, math, time, uuid, base64, glob, hashlib, hmac, glob as _glob, shutil, subprocess, threading, queue, datetime
 from urllib.parse import parse_qs, urlparse
 from contextlib import contextmanager
 import errno
@@ -215,15 +218,23 @@ except Exception:
 
 BASE = "https://www.workbuddy.cn"
 CBDOMAIN = "https://www.codebuddy.cn"   # codebuddy 域（小程序埋点 / 技能市场 / 桌面任务）
+CREDITS_PAGE_SIZE = 100
+CREDITS_PRODUCT_CODE = "p_tcaca"
+CREDITS_PACKAGE_STATUS = (0, 3)
+CREDITS_EXPIRY_WINDOW_DAYS = 365 * 101
 WEB_CONVERSATIONS_PATH = "/console/webchat/conversations"
 WEB_CONVERSATION_ACTIVE_STATUSES = ("working", "creating", "pending")
 WEB_CONVERSATION_PRUNE_KEEP = 8
-WORKBUDDY_UA_CN = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
-DESKTOP_VERSION_CN = "5.9.3"
-# 5.9.3.42398134-d4692421 官方安装包对应的构建号与 releaseDate；
-# 不要用第三方仓库里抄错的 5.8.x 旧值冒充 5.9.3 指纹。
-DESKTOP_COMMIT_CN = "d46924219e79332f49c37ccebf27292f87001b19"
-DESKTOP_RELEASE_CN = 1793093056315
+WORKBUDDY_UA_CN = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+DESKTOP_VERSION_CN = "5.12.3"
+# 5.12.3 官方分发包 cli/product.json 的 genieVersion / commit / date：
+#   genieVersion = 5.12.3
+#   commit       = ecf7b820832c1ea9d8139651012fe64f67514636
+#   date         = 2026-12-02T17:49:27.233Z → 1796233767233
+# 2026-12 起「发现应用」类任务要求电脑端 ≥ 5.12.3，旧 5.9.3 指纹会被判版本不够。
+# 上一组 5.9.3 三元组（d4692421… / 1793093056315）来自 5.9.3 真机 /v2/report 实采。
+DESKTOP_COMMIT_CN = "ecf7b820832c1ea9d8139651012fe64f67514636"
+DESKTOP_RELEASE_CN = 1796233767233
 UA = WORKBUDDY_UA_CN
 
 # ---------- 任务代码 → 中文名映射 ----------
@@ -236,6 +247,7 @@ TASK_NAME_CN = {
     "Expert_Philanthropy": "公益专家",
     "Hp_Appearance": "和平精英主题",
     "Buddy_App": "发现应用",
+    "Buddy_APP_Click": "体验发现应用",
     "Buddy_App_QQ": "企鹅教师助手",
     "Model_chat_GLM5.2": "GLM-5.2模型对话",
     "black_cat": "夜猫子活动",
@@ -642,8 +654,21 @@ def _account_identity(user, at="", rt=""):
     return "user:" + user if user else ""
 
 
+def _token_issued_at(tok):
+    """返回 JWT 签发时间 iat（无则 exp，再无则 0），用于判断两份 RT 谁更新。
+
+    重新登录会拿到更新鲜的 RT；轮换后的 store RT 也比旧环境变量更新鲜。
+    两者字符串不同、身份相同，靠签发时间决定该覆盖还是保留。
+    """
+    c = _jwt_claims(tok)
+    try:
+        return int(c.get("iat") or c.get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _parse_env_tokens(raw):
-    """解析环境变量：支持换行或 @ 分隔；每项返回 (手机号, AT, RT)。
+    """解析环境变量：支持换行、@ 或青龙同名变量拼接的 &；每项返回 (手机号, AT, RT)。
 
     合法形态（引号/首尾空格会被清理）：
       手机号:AT:RT      ← 推荐（AT 可留空 → 手机号::RT）
@@ -654,7 +679,7 @@ def _parse_env_tokens(raw):
     items = []
     if not raw:
         return items
-    for line in raw.replace("@", "\n").splitlines():
+    for line in raw.replace("@", "\n").replace("&", "\n").splitlines():
         line = line.strip().strip('"').strip("'").strip()
         if not line:
             continue
@@ -819,6 +844,29 @@ def refresh_all(verbose=True):
                 at, nrt = refresh_one(rt, ent.get("access_token", ""))
             except Exception as e:
                 at, nrt = None, str(e)[:60]
+            if not at and "revoked" in str(nrt).lower():
+                # 令牌池里的 RT 被服务端吊销，而用户可能已经在环境变量里换了新的一行。
+                # 池子一旦存在就不会再从环境变量导入（_bootstrap_store 只在缺失时跑），
+                # 于是「换了 RT 还是失效」——这里显式回退一次（issue #71）。
+                env_rt = ""
+                try:
+                    for eu, eat, ert in _parse_env_tokens(
+                            os.environ.get("WORKBUDDY_REFRESH_TOKEN", "")):
+                        if not ert:
+                            continue
+                        if (eu and eu == user) or (eat and _token_user(eat) == user):
+                            env_rt = ert
+                            break
+                except Exception:
+                    env_rt = ""
+                if env_rt and env_rt != rt:
+                    if verbose:
+                        print("   🔄 %s 令牌池 RT 已吊销，改用环境变量里的新 RT 重试"
+                              % mask_phone(user))
+                    try:
+                        at, nrt = refresh_one(env_rt, ent.get("access_token", ""))
+                    except Exception as e:
+                        at, nrt = None, str(e)[:60]
             if at:
                 store[user] = {**ent, "refresh_token": nrt or rt, "access_token": at,
                                "updated": time.strftime("%Y-%m-%d %H:%M")}
@@ -892,6 +940,7 @@ def auto_refresh():
                 if ident:
                     existing_identity.setdefault(ident, key)
             added = 0
+            changed = False
             for user, at, rt in _parse_env_tokens(env_rt):
                 if not (rt or at):
                     continue
@@ -900,6 +949,17 @@ def auto_refresh():
                     # 没有稳定身份：保留 store 里的现有账号，不用环境变量覆盖
                     continue
                 if ident in existing_identity:
+                    # 相同稳定身份：重新登录拿到的新 RT 应覆盖旧令牌池。
+                    # 用签发时间判断新旧，避免旧环境变量把已轮换的新 RT 又改回去。
+                    old_key = existing_identity[ident]
+                    ent = store.get(old_key)
+                    if (isinstance(ent, dict) and rt
+                            and rt != ent.get("refresh_token", "")
+                            and _token_issued_at(rt) > _token_issued_at(ent.get("refresh_token", ""))):
+                        ent["refresh_token"] = rt
+                        if at:
+                            ent["access_token"] = at
+                        changed = True
                     continue
                 key = user or (_token_user(at) if at else "env-%d" % (len(store) + 1))
                 if key in store:       # 同名但不是同一稳定身份：保留旧账号，另起键名
@@ -911,9 +971,15 @@ def auto_refresh():
                 store[key] = {"refresh_token": rt or "", "access_token": at or ""}
                 existing_identity[ident] = key
                 added += 1
-            if added:
+                changed = True
+            if changed:
                 _save_refresh_store(store)
-                print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
+                try:
+                    _rebuild_token_file(store)
+                except Exception as exc:
+                    print("⚠️ 令牌池已更新，但 AT 文件重建失败: %s" % str(exc)[:80])
+                if added:
+                    print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
         if not os.path.exists(REFRESH_STORE):
             return
         try:
@@ -1012,7 +1078,23 @@ def _refresh_account_once(acc, log):
             log("  ❌ 401 后自动续期异常: %s" % str(exc)[:80])
             return False
         if not access_token:
+            # 关键回退：令牌池里的 RT 可能已被服务端吊销（invalid_grant: refresh token revoked），
+            # 而用户刚在环境变量里换了新的 RT。上面为了协作会优先载入令牌池的旧值，
+            # 这里用「用户显式提供的 RT」再试一次，避免换了 RT 却仍用旧值续期（issue #71）。
+            fallback_rt = str(acc.get("refresh_token") or "")
+            if fallback_rt and fallback_rt != refresh_token:
+                log("  🔄 令牌池 RT 已失效（%s），改用环境变量提供的新 RT 重试"
+                    % str(next_refresh)[:60])
+                try:
+                    access_token, next_refresh = refresh_one(fallback_rt, acc.get("access_token", ""))
+                except Exception as exc:
+                    log("  ❌ 回退续期异常: %s" % str(exc)[:80])
+                    return False
+        if not access_token:
             log("  ❌ 401 后自动续期失败: %s" % str(next_refresh)[:100])
+            if "revoked" in str(next_refresh).lower():
+                log("     RT 被服务端吊销（revoked）：重新登录桌面端拿最新一行，"
+                    "并删除 wb_refresh_tokens.json 里该账号的旧记录再跑")
             return False
         # 即使非协作写入者在网络请求期间修改了文件，也不能回滚其更新。
         # 本程序的其他写入路径都持有同一把锁。
@@ -1129,6 +1211,7 @@ MP_TARGET_WAIT_SECONDS = 2.5
 QUERY_ONLY = "--query" in sys.argv
 NO_DESKTOP = "--no-desktop" in sys.argv
 SIGN_RETRY_ONLY = "--sign-retry-only" in sys.argv
+ACTIVITY_FORCE_CHAT = "--activity-force-chat" in sys.argv
 if "--gap" in sys.argv:
     try:
         WRITE_GAP = max(1.0, float(sys.argv[sys.argv.index("--gap") + 1]))
@@ -1490,9 +1573,14 @@ def _task_snapshot_prog(snapshot, code):
     return _task_status_of(row), progress.get("current"), progress.get("target")
 
 
+# 动态发现的新「发现应用」任务 code（如新版 5.12.3 任务），运行时由 _buddy_app_codes 填充
+_BUDDY_APP_DYNAMIC_CODES = set()
+
+
 def _is_growth_task_code(code):
     code = str(code or "")
-    return code in TASK_NAME_CN or code.startswith("expert_use_")
+    return (code in TASK_NAME_CN or code.startswith("expert_use_")
+            or code in _BUDDY_APP_DYNAMIC_CODES)
 
 
 def _task_snapshot_skip_reason(snapshot, code):
@@ -1545,13 +1633,35 @@ def _task_snapshot_needs_action(snapshot, code, row=None, state=None):
     return _task_state_needs_action(*state)
 
 
-def _run_cloud_task(label, codes, fn, log, snapshot=None):
-    """执行一个云端子任务；快照确认无需动作时不发任何上游请求。"""
+_QUIET_SKIP_PREFIXES = ("该账号未下发此任务", "已完成/已领奖", "已达标待领奖", "未到上线时间")
+
+
+def _skip_reason_is_quiet(reason):
+    """整组任务都是「该账号没有 / 已领过 / 已达标 / 未到时间」→ 可静默跳过。
+
+    日志里只保留这个账号真正要做的事，避免十几行「未下发」刷屏。
+    """
+    parts = [p.strip() for p in str(reason or "").split("；") if p.strip()]
+    if not parts:
+        return False
+    return all(any(p.startswith(pre) for pre in _QUIET_SKIP_PREFIXES) for p in parts)
+
+
+def _run_cloud_task(label, codes, fn, log, snapshot=None, quiet_stats=None):
+    """执行一个云端子任务；快照确认无需动作时不发任何上游请求。
+
+    quiet_stats 传入 dict 时，整组「未下发/已领奖/未到时间」的任务静默跳过并计数，
+    由调用方在阶段末尾打一行汇总（自动识别账号任务，日志不再刷屏）。
+    """
     if not want(*codes):
         log("   ⏭️ %s: 按配置跳过" % label)
         return None
     reason = _task_snapshot_group_skip_reason(snapshot, codes)
     if reason:
+        if quiet_stats is not None and _skip_reason_is_quiet(reason):
+            quiet_stats["quiet"] = quiet_stats.get("quiet", 0) + 1
+            quiet_stats.setdefault("reasons", []).append((label, reason))
+            return None
         log("   ⏭️ %s: 快照跳过（%s）" % (label, reason))
         return None
     try:
@@ -2069,6 +2179,151 @@ def _clean_num(v):
     return ("%.2f" % r).rstrip("0").rstrip(".")
 
 
+def _credit_parse_end(value):
+    try:
+        return datetime.datetime.strptime(
+            str(value).strip().replace("T", " ")[:19], "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _credit_precise_num(account, key):
+    for name in (key + "Precise", key):
+        if name not in account:
+            continue
+        try:
+            number = float(account.get(name))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _credit_account_remain(account, monthly=False):
+    if ("CycleCapacityRemain" in account
+            or "CycleCapacityRemainPrecise" in account):
+        return _credit_precise_num(account, "CycleCapacityRemain")
+    if monthly:
+        return None
+    return _credit_precise_num(account, "CapacityRemain")
+
+
+def _credit_is_monthly(account):
+    try:
+        capacity_type = int(float(account.get("CapacityType")))
+    except (TypeError, ValueError):
+        capacity_type = None
+    if capacity_type is not None:
+        return capacity_type == 4
+    cycle_end = _credit_parse_end(account.get("CycleEndTime"))
+    deduction_end = _credit_parse_end(account.get("DeductionEndTime"))
+    return bool(cycle_end and deduction_end
+                and deduction_end - cycle_end > datetime.timedelta(days=2))
+
+
+def _credit_account_end(account, monthly):
+    if monthly:
+        return (_credit_parse_end(account.get("CycleEndTime"))
+                or _credit_parse_end(account.get("DeductionEndTime")))
+    return (_credit_parse_end(account.get("ExpiredTime"))
+            or _credit_parse_end(account.get("CycleEndTime")))
+
+
+def _credit_expiry_line(accounts, now=None, days=7):
+    """Format live monthly-plan and promotional-credit expiry buckets."""
+    now = now or beijing_now().replace(tzinfo=None)
+    live = []
+    for account in accounts or []:
+        if not isinstance(account, dict):
+            continue
+        monthly = _credit_is_monthly(account)
+        remain = _credit_account_remain(account, monthly)
+        if remain is None or remain <= 0:
+            continue
+        end = _credit_account_end(account, monthly)
+        if not end or (not monthly and end <= now):
+            continue
+        live.append((remain, monthly, end))
+    if not live:
+        return "", ""
+    live.sort(key=lambda item: item[2])
+    horizon = now + datetime.timedelta(days=days)
+    buckets = []
+    for remain, monthly, end in live:
+        if buckets and buckets[-1][0] == end:
+            buckets[-1][1] += remain
+            buckets[-1][2] = buckets[-1][2] or monthly
+        else:
+            buckets.append([end, remain, monthly])
+
+    def segment(bucket):
+        end, remain, monthly = bucket
+        left = (end.date() - now.date()).days
+        when = "今天" if left <= 0 else "%d 天后" % left
+        tag = "月包清零" if monthly else "到期"
+        return "%s %s %g 分（%s）" % (
+            end.strftime("%m-%d"), tag, remain, when)
+
+    soon = [bucket for bucket in buckets if bucket[0] <= horizon]
+    later = [bucket for bucket in buckets if bucket[0] > horizon]
+    parts = [segment(bucket) for bucket in soon[:2]]
+    if len(soon) > 2:
+        parts.append("%d 天内共 %d 批 %g 分" % (
+            days, len(soon), sum(bucket[1] for bucket in soon)))
+    shown = [bucket[0] for bucket in soon[:2]]
+    if later:
+        next_promo = next((bucket for bucket in later if not bucket[2]), None)
+        if next_promo and next_promo[0] not in shown:
+            parts.append(segment(next_promo))
+            shown.append(next_promo[0])
+        for bucket in later:
+            if bucket[2] and bucket[0] not in shown:
+                parts.append(segment(bucket))
+                shown.append(bucket[0])
+                break
+    line = "⏰ " + "｜".join(parts)
+    warning = ""
+    if soon:
+        warning = "⚠️ 积分到期预警：%g 分将在 %d 天内失效（最早 %s，%s）" % (
+            sum(bucket[1] for bucket in soon), days,
+            soon[0][0].strftime("%m-%d"), segment(soon[0]).rsplit("（", 1)[1][:-1])
+    return line, warning
+
+
+def _credit_extract_accounts(payload):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return []
+    response = data.get("Response")
+    if isinstance(response, dict):
+        inner = response.get("Data")
+        if isinstance(inner, dict) and isinstance(inner.get("Accounts"), list):
+            return inner["Accounts"]
+    return data.get("Accounts") if isinstance(data.get("Accounts"), list) else []
+
+
+def queryCreditExpiry(s):
+    """Read per-package credit expiry from the billing resource endpoint."""
+    now = beijing_now().replace(tzinfo=None)
+    end = now + datetime.timedelta(days=CREDITS_EXPIRY_WINDOW_DAYS)
+    body = {
+        "PageNumber": 1,
+        "PageSize": CREDITS_PAGE_SIZE,
+        "ProductCode": CREDITS_PRODUCT_CODE,
+        "Status": list(CREDITS_PACKAGE_STATUS),
+        "PackageEndTimeRangeBegin": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "PackageEndTimeRangeEnd": end.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        payload = api_retry(
+            s, "POST", BASE + "/billing/meter/get-user-resource",
+            body=body, retries=3, gap=2.0).json()
+        return _credit_expiry_line(_credit_extract_accounts(payload), now)
+    except Exception as error:
+        return "", "积分到期查询失败: " + str(error)[:60]
+
+
 def queryCredits(s, meta=None):
     """积分查询：剩余积分合计 + 各套餐明细（对齐客户端 App 顶部显示的剩余积分）。
 
@@ -2093,9 +2348,16 @@ def queryCredits(s, meta=None):
                        _clean_num(remain_f), _clean_num(total_f), _clean_num(used_f)))
         if meta is not None:
             meta["total_remain"] = total_remain
-        if not out:
-            return "暂无套餐", paid
-        return ("剩余积分合计%s（%s）" % (_clean_num(total_remain), "；".join(out))), paid
+        text = ("暂无套餐" if not out
+                else "剩余积分合计%s（%s）" % (
+                    _clean_num(total_remain), "；".join(out)))
+        expiry, expiry_warning = queryCreditExpiry(s)
+        if expiry:
+            text += "\n   " + expiry
+        if meta is not None:
+            meta["expiry_line"] = expiry
+            meta["expiry_warning"] = expiry_warning
+        return text, paid
     except Exception as e:
         return "查询失败:" + str(e)[:40], False
 
@@ -2221,9 +2483,48 @@ def t_daily_activity(s, uid, nick, log):
                 state = value if isinstance(value, dict) else {}
     except Exception:
         state = {}
+    def _ping():
+        """跑一次真实对话（默认免费模型 glm-5.2）并回读热力图。"""
+        try:
+            ping_conv, _ping_reply, _ping_mid = webchat2(s, "activity", "你好，回答OK即可")
+        except Exception as exc:
+            log("   🔥每日活跃: 真实对话失败 %s" % str(exc)[:60])
+            return False, None
+        if not ping_conv:
+            log("   🔥每日活跃: 真实对话未建立会话")
+            return False, None
+        time.sleep(3)
+        ping_score = _heatmap_today_score(s)
+        return bool(ping_score and ping_score > 0), ping_score
+
     if state.get(uid) == today:
         log("   🔥每日活跃: 今日已上报，跳过")
         return
+
+    # 强制模式：不发合成事件，直接调免费模型完成一次真实对话。
+    # 对应 issue #68 —— 「活跃地图」只认真实对话的账号用这个开关。
+    _force_raw = (os.environ.get("WORKBUDDY_ACTIVITY_FORCE_CHAT") or "").strip().lower()
+    if globals().get("ACTIVITY_FORCE_CHAT", False) or _force_raw in ("1", "true", "yes", "on"):
+        log("   🔥每日活跃: 强制真实对话模式（跳过合成事件）")
+        score = _heatmap_today_score(s)
+        if score and score > 0:
+            log("   🔥每日活跃: 热力图已有点数 %s 分，无需补" % score)
+            ok = True
+        else:
+            ok, score = _ping()
+        if ok:
+            log("   🔥每日活跃: 真实对话已点亮，热力图 %s 分" % score)
+            try:
+                state[uid] = today
+                with open(state_file, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(state, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+            except Exception as exc:
+                log("   🔥每日活跃: 本地去重状态保存失败 %s" % str(exc)[:50])
+        else:
+            log("   🔥每日活跃: 真实对话未点亮热力图，下轮继续重试")
+        return
+
     now = int(time.time() * 1000)
     conv_id = _new_conversation_id()
     request_id = _new_message_id()
@@ -2288,16 +2589,9 @@ def t_daily_activity(s, uid, nick, log):
         log("   🔥每日活跃: 热力图已点亮 %s 分" % score)
     elif _env_enabled("WORKBUDDY_ACTIVITY_CHAT_FALLBACK", True):
         log("   🔥每日活跃: 合成事件未计分，尝试一次真实对话兜底")
-        try:
-            conv_id, _reply, _message_id = webchat2(
-                s, "activity", "你好，回答OK即可")
-            if conv_id:
-                time.sleep(3)
-                score = _heatmap_today_score(s)
-                if score and score > 0:
-                    log("   🔥每日活跃: 真实对话兜底成功，热力图 %s 分" % score)
-        except Exception as exc:
-            log("   🔥每日活跃: 真实对话兜底失败 %s" % str(exc)[:60])
+        ok, score = _ping()
+        if ok:
+            log("   🔥每日活跃: 真实对话兜底成功，热力图 %s 分" % score)
     else:
         log("   🔥每日活跃: 合成事件未计分，真实对话兜底已关闭")
 
@@ -2779,18 +3073,48 @@ def t_team_3(s, uid, nick, log):
     log("   召唤3次专家团: %s %s/%s" % (st, cur, tgt))
 
 
+def _buddy_app_codes(snapshot=None, rows=None):
+    """Buddy 应用任务代码：固定两个 + 动态发现的「发现应用」类新任务。
+
+    WorkBuddy 会不定时上线新版「体验 WorkBuddy『发现应用』」任务（不同 task_code，
+    可能带客户端版本门槛）。这里按标题/描述匹配，避免新 code 未收录就被漏掉。
+    """
+    codes = ["Buddy_App", "Buddy_App_QQ", "Buddy_APP_Click"]
+    if rows is None and isinstance(snapshot, dict):
+        rows = list((snapshot.get("rows") or {}).values())
+    for row in (rows or []):
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("task_code") or row.get("code") or "").strip()
+        if not code or code in codes:
+            continue
+        blob = " ".join(str(row.get(k) or "") for k in
+                        ("title", "task_title", "task_name", "task_desc", "description"))
+        if "发现应用" in blob or "Buddy 应用" in blob or "Buddy应用" in blob:
+            codes.append(code)
+            globals().setdefault("_BUDDY_APP_DYNAMIC_CODES", set()).add(code)
+    return codes
+
+
 def t_buddy_apps(s, uid, nick, log):
     """发现应用/企鹅教师助手：desktop_buddy5_sequence + report_desktop_events"""
-    for task in ("Buddy_App", "Buddy_App_QQ"):
+    try:
+        codes = _buddy_app_codes(rows=_growth_task_rows(s))
+    except NameError:
+        # 单测按源码装载本函数时不会带上这两个 helper，退回固定两个 code
+        codes = ["Buddy_App", "Buddy_App_QQ"]
+    for task in codes:
         st, cur, tgt = prog(s, task)
         if st is None:
-            # 未下发（如 Buddy_App_QQ 已下线）→ 不发 buddyapp 五连
-            log("   %s: 当前任务列表未下发（可能已下线），跳过" % task)
+            # 未下发（如 Buddy_App_QQ 已下线）→ 静默跳过，不发 buddyapp 五连
             continue
         if st in ("completed", "claimed"):
             continue
-        buddy_id = QQ_TPL if "QQ" in task else "buddy-app-default"
-        buddy_name = "企鹅教师助手" if "QQ" in task else "发现应用"
+        # 统一用真机验证过的「企鹅教师助手」Buddy（cb_y5Dy46tPQGGWtueMxXbe）：
+        # 实测进入它会把 Buddy_App（进入任意一个 Buddy 应用）与 Buddy_App_QQ 一并点亮；
+        # 旧代码给 Buddy_App 用的 "buddy-app-default" 是占位 id，不是真实应用。
+        buddy_id = QQ_TPL
+        buddy_name = "企鹅教师助手"
         evs = desktop_buddy5_sequence(uid, nick, buddy_id, buddy_name)
         try:
             report_status = report_desktop_events(s, uid, nick, evs)
@@ -2806,7 +3130,8 @@ def t_buddy_apps(s, uid, nick, log):
                 claim(s, task, log)
         except Exception as e:
             log("   %s: buddyapp failed %s" % (task, str(e)[:60]))
-    log("   发现应用/企鹅教师助手: %s / %s" % (prog(s, "Buddy_App")[0], prog(s, "Buddy_App_QQ")[0]))
+    log("   发现应用/企鹅教师助手: %s" % " / ".join(
+        "%s=%s" % (c, prog(s, c)[0]) for c in codes))
 
 
 def _fetch_hp_theme(s):
@@ -3351,8 +3676,7 @@ def t_redeem(s, uid, nick, log, streak_days=None):
     for tier, need, label in tiers:
         tst = status.get(tier, "")
         if tst == "claimed":
-            log("   🎁兑换%s档: 已兑换过" % label)
-            continue
+            continue  # 已兑换：静默
         if tst == "locked" or (streak_days is not None and streak_days < need):
             continue
         rr = s.post(BASE + "/v2/activity/growth/redeem",
@@ -3366,7 +3690,7 @@ def t_redeem(s, uid, nick, log, streak_days=None):
                                                         d.get("energy_granted", 0),
                                                         d.get("chances_granted", 0), extra))
         elif code == 409:
-            log("   🎁兑换%s档: 已兑换过" % label)
+            pass  # 已兑换：静默
         # 403=天数不足，静默
 
 
@@ -4177,8 +4501,7 @@ def t_first_buddy(s, uid, nick, log, initial_state=None):
                     else prog(s, "first_buddy"))
     have = has_buddy(s)
     if st in ("completed", "claimed") and have is not False:
-        log("   🐱首只Buddy: 已 %s %s/%s" % (st, cur, tgt))
-        return
+        return  # 已完成：静默
     if have is False and st in ("completed", "claimed"):
         log("   🐱首只Buddy: 任务已 %s，但服务端无 Buddy 实例 → 尝试补建" % st)
     ensure_first_buddy(s, uid, nick, log)
@@ -5007,6 +5330,47 @@ def _campaign_app_terminal(payload):
     return None, None
 
 
+# ── App 云端会话收尾 ──
+# 「解锁 App 强大能力」的判据是「真跑完一轮 App 云端对话」，跑完会在客户端会话列表
+# 里留下一条记录（标题由平台按内容生成，于是成了 "Simple greeting test"）。
+# 这里在判据轮询结束后尽力删掉会话；删不掉不影响任务本身（issue #70）。
+_CAMPAIGN_APP_PENDING_CLEANUP = []
+
+
+def _campaign_app_cleanup(meta, log):
+    """尽力删除 App 云端会话，返回是否删成功。"""
+    sid = str(meta.get("id") or meta.get("sessionId") or "")
+    tok = str(meta.get("token") or "")
+    uid = str(meta.get("uid") or "")
+    if not sid:
+        return False
+    sess = requests.Session()
+    sess.trust_env = False
+    attempts = (
+        ("POST", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s/delete" % sid),
+        ("DELETE", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s" % sid),
+        ("POST", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s/close" % sid),
+    )
+    for method, url in attempts:
+        try:
+            kwargs = {"headers": _campaign_app_headers(tok, uid), "timeout": 20, "verify": True}
+            if method == "POST":
+                kwargs["json"] = {}
+            resp = sess.request(method, url, **kwargs)
+            if resp.status_code < 300:
+                log("      🧹 已清理 App 会话 %s" % sid[:12])
+                return True
+        except Exception:
+            continue
+    log("      ⚠️ App 会话清理未成功（不影响任务到账）")
+    return False
+
+
+def _campaign_app_flush_cleanup(log):
+    while _CAMPAIGN_APP_PENDING_CLEANUP:
+        _campaign_app_cleanup(_CAMPAIGN_APP_PENDING_CLEANUP.pop(0), log)
+
+
 def _campaign_app_chat(s, uid, nick, log, prompt=None):
     """app 任务：建会话 + 一次 ACP bootstrap 真跑完一轮对话（App 走的同一条路）。
 
@@ -5037,6 +5401,12 @@ def _campaign_app_chat(s, uid, nick, log, prompt=None):
         if not box:
             log("      ✗ 建会话失败：boxUrl 不是受信任的 HTTPS 官方域名")
             return False
+        # 记下会话元信息，等判据轮询完再清理（见 _campaign_app_cleanup）。
+        # 用 globals().setdefault 兜底：单测按源码装载该函数时，模块级列表不在命名空间里。
+        globals().setdefault("_CAMPAIGN_APP_PENDING_CLEANUP", []).append({
+            "id": sess.get("id") or sess.get("conversationId") or sess.get("sessionId") or "",
+            "token": box_tok, "uid": uid,
+        })
         info = {"ideType": "WorkBuddy_APP", "ideName": "app_cloud", "ideVersion": "2.8.0",
                 "extName": "WorkBuddy_APP", "extVersion": "2.8.0",
                 "machineId": _campaign_app_machine(uid), "userId": uid, "userNickname": nick}
@@ -5132,6 +5502,12 @@ def _campaign_fire(s, uid, nick, spec, task, log):
     if kind == "desktop":
         return _campaign_desktop_same(s, uid, nick, spec, task, log)
     if kind == "app":
+        # 这一类会真跑一轮云端对话（prompt 固定为「你只需要回复"Hi"」），
+        # 会在客户端留下大量 "Simple greeting test" 会话（issue #70）。
+        # 只想要积分、不想被对话记录刷屏的，可以关掉。
+        if _env_enabled("WORKBUDDY_SKIP_CAMPAIGN_APP", False):
+            log("      ⏭️ %s: WORKBUDDY_SKIP_CAMPAIGN_APP=1，跳过（不产生对话）" % task["label"])
+            return False
         return _campaign_app_chat(s, uid, nick, log)
     if kind == "chat":
         return mp_report(s, uid, nick, [mp_chat_event(uid, nick, None)],
@@ -5174,6 +5550,13 @@ def t_campaigns(s, uid, nick, log):
         if not rows:
             log("   ⏭️ %s: 活动任务未下发/已结束" % spec["label"])
             continue
+        # 全部任务都已领奖 → 折叠成一行，不再逐条刷「已领奖」
+        _spec_tasks = spec["tasks"]
+        if _spec_tasks and all((rows.get(t["task"]) or {}).get("claimed_at")
+                               for t in _spec_tasks):
+            log("   🎪 %s（%s）: 全部已领奖 %d/%d"
+                % (spec["label"], camp, len(_spec_tasks), len(_spec_tasks)))
+            continue
         log("   🎪 %s（%s）" % (spec["label"], camp))
         for task in spec["tasks"]:
             code = task["task"]
@@ -5205,6 +5588,12 @@ def t_campaigns(s, uid, nick, log):
                 cur = _campaign_poll(s, uid, camp, code, target,
                                      tries=max(2, wait // poll),
                                      gap=poll, log=log)
+                # 判据已落库，此时清理 App 会话不会影响进度。
+                # 用 os.getenv 而非 _env_enabled：t_campaigns 会被单测按源码装载，
+                # 模块级 helper 不在那个命名空间里。
+                if (os.getenv("WORKBUDDY_CAMPAIGN_APP_CLEANUP", "1").strip().lower()
+                        not in ("0", "false", "no", "off")):
+                    _campaign_app_flush_cleanup(log)
             else:
                 # 最多补发「还差几次」，不做额外重发：判据延迟时宁可交给下一轮，
                 # 也不对官方活动多发事件。
@@ -5837,7 +6226,8 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
     不参与最终有效期提醒或完成度汇报。
     """
     known = {"create_canvas", "playbook_prompt", "RichMeow_Chat", "Library_read", "Expert_lighthouse",
-             "Expert_Philanthropy", "Hp_Appearance", "Buddy_App", "Buddy_App_QQ", "Model_chat_GLM5.2",
+             "Expert_Philanthropy", "Hp_Appearance", "Buddy_App", "Buddy_APP_Click",
+             "Buddy_App_QQ", "Model_chat_GLM5.2",
              "black_cat", "Expert_team_use_3", "first_buddy", "chat_5", "skill_share", "skill_1", "expert_5",
              "template_5", "automation_1", "workstation_expert", "WorkBuddy_Valorant",
              "expert_use_maidehao", "expert_use_douyinyin",
@@ -5878,6 +6268,7 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
     if not rows:
         log("   ⚠️任务发现未取得任何任务行")
         return
+    level_items = []
     for t in rows:
         if not isinstance(t, dict):
             continue
@@ -5888,16 +6279,18 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
         title = str(t.get("title") or t.get("task_title") or t.get("task_name") or "")
         desc = str(t.get("task_desc") or t.get("description") or "")[:50]
         if code in LEVEL_TASK_CODES:
-            if code == "wechat_linked":
-                log("   ⚠️等级任务需客户端: %s %s — 需在官方客户端绑定微信" % (code, title))
-            else:
-                log("   ℹ️等级任务(只发现): %s %s %s" % (code, title, st))
+            # 等级任务是客户端侧行为，脚本只读：合并成一行，不逐条刷屏
+            level_items.append("%s=%s" % (title or code, st or "?"))
+            continue
         elif "subscribe" in code.lower() or "公众号" in (title + desc):
             log("   ⚠️新任务需手动: %s %s (%s) — 需微信扫码关注公众号" % (code, title, desc))
         elif "donat" in code.lower() or "捐款" in desc or "公益" in title:
             log("   ⚠️新任务需手动: %s %s (%s) — 涉及真实捐款" % (code, title, desc))
         else:
             log("   ⚠️未覆盖新任务: %s %s (%s) — 请反馈更新脚本" % (code, title, desc))
+    if level_items:
+        log("   ℹ️ 等级任务 %d 项（客户端侧，脚本只读）：%s"
+            % (len(level_items), " · ".join(level_items)))
 
 
 def claim_ready_tasks(s, log):
@@ -6410,6 +6803,7 @@ def run_account(idx, acc, do_desktop):
                                              verify=False)).get("data") or {}).get("streak") or {})
     summary["credits"] = credits
     summary["credits_before"] = credit_meta.get("total_remain")
+    summary["credits_expiry"] = credit_meta.get("expiry_line")
     summary["usage"] = usage
     summary["streak"] = streak.get("days", "?")
     _ck = _checkin_status(s)          # 签到活动口径（与活跃连签分开显示，issue #21）
@@ -6459,11 +6853,10 @@ def run_account(idx, acc, do_desktop):
             task_snapshot, "skill_1",
             state=(skill_st, skill_cur, skill_tgt))
     desktop_skipped = False
-    if desktop_snapshot_ok and (not need_rich or not need_skill):
-        log("  🖥️ 桌面任务: 快照跳过可结算项 RichMeow=%s skill_1=%s" % (
+    # 快照里桌面任务都已完成/未下发 → 静默（只留真正要做的）
+    if desktop_snapshot_ok and (need_rich or need_skill):
+        log("  🖥️ 桌面任务: 待做 RichMeow=%s skill_1=%s" % (
             rich_st or "未下发", skill_st or "未下发"))
-    elif rich_st is None or skill_st is None:
-        log("  🖥️ 桌面任务: 有任务未下发（RichMeow=%s skill_1=%s），未下发项不执行" % (rich_st, skill_st))
     if (need_rich or need_skill) and not want("desktop", "RichMeow_Chat", "skill_1"):
         log("  🖥️ 桌面任务: 按配置跳过（desktop）")
         need_rich = need_skill = False
@@ -6473,9 +6866,8 @@ def run_account(idx, acc, do_desktop):
         t_desktop_tasks(s, uid, nick, tok, log, need_rich, need_skill)
     elif need_rich or need_skill:
         log("── 桌面任务跳过(--no-desktop): RichMeow=%s skill_1=%s ──" % (need_rich, need_skill))
-    else:
-        if not desktop_skipped:
-            log("  🖥️ 桌面任务: 无需执行（已结算、锁定或未下发），跳过")
+    elif not desktop_skipped:
+        pass  # 桌面任务已结算/未下发：静默，不再打「无需执行」
     # 任务
     log("  ☁️ ── 云端任务 ──")
     if TASK_ONLY or TASK_SKIP:
@@ -6487,7 +6879,8 @@ def run_account(idx, acc, do_desktop):
         _usage = {"chat_5", "model_chat_glm5.2", "desktop", "richmeow_chat", "skill_share", "skill_1", "black_cat",
                   "expert_5", "expert_team_use_3", "template_5", "create_canvas", "playbook_prompt",
                   "sequential_tasks_1", "sequential_tasks_3", "sequential_tasks_5",
-                  "automation_1", "library_read", "hp_appearance", "buddy_app", "buddy_app_qq",
+                  "automation_1", "library_read", "hp_appearance", "buddy_app",
+                  "buddy_app_click", "buddy_app_qq",
                   "expert_lighthouse", "workbuddy_valorant", "expert_use_maidehao",
                   "expert_use_douyinyin", "expert_use_shangjia_xuanchuan",
                   "expert_use_bowangwang"}
@@ -6496,13 +6889,16 @@ def run_account(idx, acc, do_desktop):
             log("   ⚠️ 未包含任何「使用类」任务 → 成长中心的今日活跃（热力墙）不会点亮")
             log("      （签到/积分不受影响；想同时点亮热力墙建议保留一个对话类任务：WORKBUDDY_TASKS=checkin,travel,chat_5）")
 
+    task_stats = {"quiet": 0, "reasons": []}
+
     def _run(label, codes, fn):
-        return _run_cloud_task(label, codes, fn, log, snapshot=task_snapshot)
+        return _run_cloud_task(label, codes, fn, log, snapshot=task_snapshot,
+                               quiet_stats=task_stats)
 
     # 前置：无 Buddy 实例时，其余任务 accept 会被服务端拒绝（prerequisite not met: first_buddy）
     first_row = _task_snapshot_row(task_snapshot, "first_buddy")
     first_reason = _task_snapshot_skip_reason(task_snapshot, "first_buddy")
-    if first_reason:
+    if first_reason and not _skip_reason_is_quiet(first_reason):
         log("   🐱首只Buddy: 快照状态「%s」，仍回读实例前置" % first_reason)
     t_first_buddy(
         s, uid, nick, log,
@@ -6523,7 +6919,8 @@ def run_account(idx, acc, do_desktop):
         log("   ⏭️ 每日签到: 按配置跳过（不在本次任务白名单内）")
         _checkin_state["skipped"] = True
     _run("召唤3次专家团", ["Expert_team_use_3"], lambda: t_team_3(s, uid, nick, log))
-    _run("发现应用/企鹅教师助手", ["Buddy_App", "Buddy_App_QQ"], lambda: t_buddy_apps(s, uid, nick, log))
+    _run("发现应用/企鹅教师助手", _buddy_app_codes(snapshot=task_snapshot),
+         lambda: t_buddy_apps(s, uid, nick, log))
     _run("和平精英主题", ["Hp_Appearance"], lambda: t_theme(s, uid, nick, log))
     _run("体验资料库", ["Library_read"], lambda: t_library(s, uid, nick, log))
     _run("设计/自动化/灵感", ["create_canvas", "automation_1", "playbook_prompt"],
@@ -6584,6 +6981,31 @@ def run_account(idx, acc, do_desktop):
         t_unknown_tasks(s, uid, nick, log, snapshot=task_snapshot)
     except Exception as e:
         log("   ⚠️任务发现异常: %s" % str(e)[:80])
+    # 自动识别账号任务：只留这个账号真正要做的事，其余静默跳过并汇总一行
+    if task_stats.get("quiet") and isinstance(task_snapshot, dict):
+        # 只统计成长任务（桌面 / 小程序两源）；等级任务是客户端侧只读，不算「待做」
+        _have = set()
+        for _src_key in ("desktop", "mp"):
+            for _row in (((task_snapshot.get("sources") or {}).get(_src_key) or {})
+                         .get("rows") or []):
+                _code = _task_code_of(_row)
+                if _code:
+                    _have.add(_code)
+        _act = sorted((task_snapshot.get("actionable") or set()) & _have)
+        _rdy = sorted((task_snapshot.get("ready") or set()) & _have)
+        _act_known = [c for c in _act if _is_growth_task_code(c)]
+        _act_manual = [c for c in _act if c not in _act_known]
+        _names = "、".join(TASK_NAME_CN.get(c, c) for c in _act_known[:6])
+        if len(_act_known) > 6:
+            _names += " 等 %d 项" % len(_act_known)
+        _manual_txt = ""
+        if _act_manual:
+            _manual_txt = " · 需手动 %d：%s" % (
+                len(_act_manual), "、".join(_act_manual[:4]))
+        log("   📋 任务自动识别：本账号下发 %d 项（待做 %d%s · 待领奖 %d%s）· 静默跳过 %d 组（未下发/已领奖/未到时间）"
+            % (len(_have), len(_act_known),
+               ("：" + _names) if _names else "", len(_rdy), _manual_txt,
+               task_stats["quiet"]))
     # 领奖：按进度补领，不依赖 accept_status 的瞬时状态
     log("  🎁 ── 领奖 ──")
     claim_ready_tasks(s, log)
@@ -6670,6 +7092,8 @@ def build_summary(summaries):
                 _clean_num(before), _clean_num(after), sign, _clean_num(delta)))
         else:
             lines.append("   💰 %s" % (credits if credits else "暂无数据"))
+        if sm.get("credits_expiry"):
+            lines.append("   " + sm["credits_expiry"])
         lines.append("   📊 %s" % (usage if usage else "暂无数据"))
         lines.append("   🌱 等级%s | 签到连签%s天 | 活跃连签%s天 | 能量%s"
                      % (level, sm.get("checkin_streak", "?"), streak, energy))
